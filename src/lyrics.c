@@ -143,7 +143,8 @@ size_t lyrics_highlight(const Line *l, int64_t us) {
   Cue cue = l->words[i - 1];
   size_t limit = i < l->count ? l->words[i].byte : strlen(l->text);
   if (cue.end > cue.time && us < cue.end) {
-    if(cue.end_byte>=cue.byte && cue.end_byte<limit)limit=cue.end_byte;
+    if (cue.end_byte >= cue.byte && cue.end_byte < limit)
+      limit = cue.end_byte;
     size_t byte =
         cue.byte + (size_t)((limit - cue.byte) *
                             ((us - cue.time) / (double)(cue.end - cue.time)));

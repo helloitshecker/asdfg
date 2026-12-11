@@ -1,11 +1,14 @@
 #pragma once
 #include "lyrics.h"
+#include <sqlite3.h>
 #include <stdatomic.h>
 #include <time.h>
 typedef struct {
   const atomic_uint *generation;
   unsigned expected;
   time_t next_request;
+  sqlite3 *cache;
+  bool cache_positive;
 } ProviderContext;
 typedef Lyrics *(*DecodeResult)(const char *, size_t, const State *);
 Lyrics *provider_get(ProviderContext *, const State *, const char *base,

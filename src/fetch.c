@@ -1,3 +1,4 @@
+#include "paths.h"
 #include "provider.h"
 #include <curl/curl.h>
 #include <fcntl.h>
@@ -66,6 +67,19 @@ static void *retrieve(void *data) {
   Fetcher *f = data;
   ProviderContext ctx = {.generation = &f->generation};
   ProviderContext providers[3] = {ctx, ctx, ctx};
+  char cache_path[PATH_MAX];
+  sqlite3 *cache = NULL;
+  if (app_path(CACHE_HOME, "lyrics.sqlite3", true, cache_path) == 0 &&
+      sqlite3_open(cache_path, &cache) == SQLITE_OK &&
+      sqlite3_exec(cache,
+                   "CREATE TABLE IF NOT EXISTS responses(url TEXT PRIMARY "
+                   "KEY,body BLOB,expires INTEGER NOT NULL)",
+                   NULL, NULL, NULL) == SQLITE_OK) {
+    for (int i = 0; i < 3; i++)
+      providers[i].cache = cache;
+    providers[1].cache_positive =
+        true; // Unison explicitly permits local caching.
+  }
   pthread_mutex_lock(&f->lock);
   while (!f->stop) {
     if (ctx.expected == atomic_load(&f->generation)) {
@@ -127,6 +141,7 @@ static void *retrieve(void *data) {
       lyrics_free(d);
   }
   pthread_mutex_unlock(&f->lock);
+  sqlite3_close(cache);
   return NULL;
 }
 Fetcher *fetcher_new(void) {
@@ -177,7 +192,8 @@ void fetcher_update(Fetcher *f, State *s) {
   snprintf(s->curator_url, sizeof(s->curator_url), "%s",
            d ? d->curator_url : "");
   snprintf(s->source, sizeof(s->source), "%s", f->active_source);
-  int line = lyrics_at(d, s->position_us);
+  int64_t position = s->position_us + (int64_t)s->offset_ms * 1000;
+  int line = lyrics_at(d, position);
   if (d && !d->synced)
     line = 0;
   for (int i = 0; i < 3; i++) {
@@ -185,9 +201,9 @@ void fetcher_update(Fetcher *f, State *s) {
     snprintf(s->lyric[i], sizeof(s->lyric[i]), "%s",
              d && n >= 0 && (size_t)n < d->count ? d->lines[n].text : "");
   }
-  s->lit = d && line >= 0 ? (int)lyrics_highlight(&d->lines[line],
-                                                  s->position_us + d->offset)
-                          : 0;
+  s->lit = d && line >= 0
+               ? (int)lyrics_highlight(&d->lines[line], position + d->offset)
+               : 0;
 }
 void fetcher_free(Fetcher *f) {
   pthread_mutex_lock(&f->lock);

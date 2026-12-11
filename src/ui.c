@@ -1,5 +1,6 @@
 #include "editor.h"
 #include "player.h"
+#include "theme.h"
 #include "visual.h"
 #include <errno.h>
 #include <math.h>
@@ -18,6 +19,11 @@ static void label(struct ncplane *p, int y, int x, int width, const char *s,
   if (width <= 0 || y < 0 || y >= (int)ncplane_dim_y(p))
     return;
   ncplane_set_fg_rgb(p, color);
+  nccell base = NCCELL_TRIVIAL_INITIALIZER;
+  if (ncplane_at_yx_cell(p, y, x, &base) >= 0) {
+    ncplane_set_bg_rgb(p, ncchannels_bg_rgb(base.channels));
+    nccell_release(p, &base);
+  }
   ncplane_set_styles(p, bold ? NCSTYLE_BOLD : NCSTYLE_NONE);
   mbstate_t mb = {0};
   int used = 0;
@@ -50,6 +56,7 @@ typedef struct {
   Tile tiles[4];
   int rows, cols, control;
   Images *images;
+  Transition theme;
   char album[32], search[256];
 } Collection;
 static void gallery_clear(Collection *c) {
@@ -133,9 +140,15 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
   sleeve_layout(v, nc, s, help || view, collection->images);
   if (help || view != ALBUMS)
     gallery_clear(collection);
-  unsigned accent = v->accent ? v->accent : 0xc5abfc;
+  unsigned target = v->accent ? v->accent : 0xc5abfc;
+  if (view && collection->theme.to)
+    target = collection->theme.to;
+  unsigned accent =
+      theme_tick(&collection->theme, target, monotonic_ms(), s->reduced_motion);
   uint64_t corners[4] = {0};
-  unsigned tones[] = {((accent >> 2) & 0x3f3f3f), 0x191823, 0x14121b, 0x19151d};
+  unsigned tones[] = {perceptual_mix(0x211a27, accent, .24),
+                      perceptual_mix(0x191823, accent, .025), 0x14121b,
+                      0x19151d};
   for (int i = 0; i < 4; i++)
     ncchannels_set_bg_rgb(&corners[i], tones[i]);
   ncplane_gradient(p, 0, 0, rows, cols, " ", 0, corners[0], corners[1],
@@ -163,15 +176,33 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
     gallery(nc, collection, page, selected, rows, cols);
   } else if (view == BACKGROUND) {
     const char *names[] = {"Continue playback after closing the interface",
-                           "Shuffle", "Repeat", "Audio output"};
-    const char *values[] = {
-        s->background ? "On" : "Off", s->shuffle ? "On" : "Off",
-        s->repeat == 1   ? "Track"
-        : s->repeat == 2 ? "Queue"
-                         : "Off",
-        s->format[0] ? s->format : "PipeWire · 48000 Hz · float stereo"};
-    for (int i = 0; i < 4; i++) {
-      int y = 4 + i * 3;
+                           "Shuffle",
+                           "Repeat",
+                           "Audio output",
+                           "Track ReplayGain",
+                           "Resampling filter",
+                           "Reduced motion",
+                           "Spectrum",
+                           "Lyric timing offset"};
+    char offset[48];
+    snprintf(offset, sizeof(offset), "%+d ms   ·   ← / →", s->offset_ms);
+    const char *values[] = {s->background ? "On" : "Off",
+                            s->shuffle ? "On" : "Off",
+                            s->repeat == 1   ? "Track"
+                            : s->repeat == 2 ? "Queue"
+                                             : "Off",
+                            s->format[0] ? s->format
+                                         : "PipeWire · 48000 Hz · float stereo",
+                            s->replaygain ? "On" : "Off",
+                            s->resampler ? "64 taps" : "32 taps",
+                            s->reduced_motion ? "On" : "Off",
+                            s->visualize ? "On" : "Off",
+                            offset};
+    int first = selected - (rows - 4) / 3 + 1;
+    if (first < 0)
+      first = 0;
+    for (int i = first; i < 9; i++) {
+      int y = 4 + (i - first) * 3;
       label(p, y, x, w, names[i], i == selected ? accent : 0xc9bbce,
             i == selected);
       label(p, y + 1, x + 2, w - 2, values[i], 0xf6ecfa, false);
@@ -239,7 +270,7 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
       label(p, y + 6, v->text_x, cols - v->text_x - 1, s->lyric[1], accent,
             true);
     if (rows >= 10) {
-      if (rows >= 25 && s->playing) {
+      if (rows >= 25 && s->playing && s->visualize) {
         const char *bars[] = {" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"};
         for (int i = 0; i < 32 && i < w; i++)
           label(p, rows - 6, x + i, 1, bars[(int)(s->spectrum[i] * 8)], accent,
@@ -331,7 +362,12 @@ int interface_run(int fd) {
       notcurses_render(nc);
       dirty = false;
     }
-    if (poll(fds, 3, -1) < 0) {
+    int wake = poll(fds, 3, collection.theme.moving ? 17 : -1);
+    if (!wake) {
+      dirty = true;
+      continue;
+    }
+    if (wake < 0) {
       if (errno == EINTR)
         continue;
       result = 1;
@@ -541,7 +577,7 @@ int interface_run(int fd) {
         case NCKEY_UP:
         case NCKEY_DOWN:
           if (view == BACKGROUND) {
-            selected = (selected + 4 + (key == NCKEY_UP ? -1 : 1)) % 4;
+            selected = (selected + 9 + (key == NCKEY_UP ? -1 : 1)) % 9;
             break;
           }
           if (view == EQ && selected < s.eq.count) {
@@ -584,6 +620,22 @@ int interface_run(int fd) {
             if (selected == 2) {
               cmd.cmd = REPEAT;
               cmd.number = (s.repeat + 1) % 3;
+            }
+            if (selected == 4) {
+              cmd.cmd = REPLAYGAIN;
+              cmd.number = !s.replaygain;
+            }
+            if (selected == 5) {
+              cmd.cmd = RESAMPLER;
+              cmd.number = !s.resampler;
+            }
+            if (selected == 6) {
+              cmd.cmd = MOTION;
+              cmd.number = !s.reduced_motion;
+            }
+            if (selected == 7) {
+              cmd.cmd = SPECTRUM;
+              cmd.number = !s.visualize;
             }
             break;
           }
@@ -628,6 +680,11 @@ int interface_run(int fd) {
           break;
         case NCKEY_LEFT:
         case NCKEY_RIGHT:
+          if (view == BACKGROUND && selected == 8) {
+            cmd.cmd = LYRIC_OFFSET;
+            cmd.number = s.offset_ms + (key == NCKEY_LEFT ? -50 : 50);
+            break;
+          }
           if (view == EQ && s.eq.count) {
             selected = (selected + s.eq.count + (key == NCKEY_LEFT ? -1 : 1)) %
                        s.eq.count;

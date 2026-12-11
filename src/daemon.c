@@ -34,6 +34,7 @@ int serve(int ready) {
     return 1;
   State state = {.version = 1, .volume = 80};
   eq_flat(&state.eq);
+  state.visualize = 1;
   state.background = background_setting();
   Library library = {0};
   if (library_open(&library, &state) < 0)
@@ -119,6 +120,45 @@ int serve(int ready) {
       state.error = 0;
       state.message[0] = 0;
       switch (req.cmd) {
+      case DEVICE:
+      case REPLAYGAIN:
+      case RESAMPLER: {
+        State next = state;
+        if (req.cmd == DEVICE) {
+          if (strlen(req.path) >= sizeof(next.device)) {
+            state.error = 1;
+            strcpy(state.message, "Node name too long");
+            break;
+          }
+          strcpy(next.device, req.path);
+        } else if (req.cmd == REPLAYGAIN)
+          next.replaygain = !!req.number;
+        else
+          next.resampler = !!req.number;
+        if (audio) {
+          Audio *replacement =
+              audio_open(state.track, state.position_us, !state.playing, &next);
+          if (!replacement) {
+            state.error = next.error;
+            strcpy(state.message, next.message);
+            break;
+          }
+          audio_close(audio);
+          audio = replacement;
+        }
+        state = next;
+        break;
+      }
+      case MOTION:
+        state.reduced_motion = !!req.number;
+        break;
+      case SPECTRUM:
+        state.visualize = !!req.number;
+        break;
+      case LYRIC_OFFSET:
+        if (req.number >= -60000 && req.number <= 60000)
+          state.offset_ms = req.number;
+        break;
       case BACKGROUND:
         if (background_write(!!req.number) < 0) {
           state.error = 1;
@@ -176,18 +216,15 @@ int serve(int ready) {
       case FETCH:
         fetcher_request(fetcher, &state);
         break;
-      case QUEUE:
       case DETAIL: {
-        if (req.cmd == DETAIL) {
-          State detail = state;
-          if (library_path(&library, req.number, detail.track) < 0)
-            detail.error = 1;
-          if (send(fd, &detail, sizeof(detail), MSG_NOSIGNAL) != sizeof(detail))
-            goto disconnected;
-          continue;
-        }
-        [[fallthrough]];
+        State detail = state;
+        if (library_path(&library, req.number, detail.track) < 0)
+          detail.error = 1;
+        if (send(fd, &detail, sizeof(detail), MSG_NOSIGNAL) != sizeof(detail))
+          goto disconnected;
+        continue;
       }
+      case QUEUE:
       case ALBUMS:
       case ALBUM_TRACKS:
       case BROWSE: {

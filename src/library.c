@@ -78,6 +78,10 @@ int library_open(Library *l, State *s) {
           "INTEGER,volume INTEGER,cursor INTEGER);"
           "CREATE TABLE IF NOT EXISTS equalizer(slot INTEGER PRIMARY KEY,hz "
           "REAL,gain REAL,q REAL,type INTEGER,preamp REAL,bypass INTEGER);"
+          "CREATE TABLE IF NOT EXISTS preferences(id INTEGER PRIMARY "
+          "KEY,shuffle INTEGER,repeat INTEGER,device TEXT,replaygain "
+          "INTEGER,resampler INTEGER,reduced INTEGER,visualize "
+          "INTEGER,offset_ms INTEGER);"
           "PRAGMA user_version=1; COMMIT;") < 0)
     return -1;
   sqlite3_stmt *q =
@@ -108,6 +112,20 @@ int library_open(Library *l, State *s) {
   if (eq.count && eq_valid(&eq))
     s->eq = eq;
   l->notify = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  q = query(l->db, "SELECT "
+                   "shuffle,repeat,device,replaygain,resampler,reduced,"
+                   "visualize,offset_ms FROM preferences WHERE id=1");
+  if (sqlite3_step(q) == SQLITE_ROW) {
+    s->shuffle = sqlite3_column_int(q, 0);
+    s->repeat = sqlite3_column_int(q, 1);
+    copy_column(q, 2, s->device, sizeof(s->device));
+    s->replaygain = sqlite3_column_int(q, 3);
+    s->resampler = sqlite3_column_int(q, 4);
+    s->reduced_motion = sqlite3_column_int(q, 5);
+    s->visualize = sqlite3_column_int(q, 6);
+    s->offset_ms = sqlite3_column_int(q, 7);
+  }
+  sqlite3_finalize(q);
   return l->notify < 0 ? -1 : 0;
 }
 void library_close(Library *l, const State *s) {
@@ -145,6 +163,19 @@ void library_close(Library *l, const State *s) {
     sqlite3_finalize(q);
     sql(l->db, ok ? "COMMIT" : "ROLLBACK");
   }
+  q = query(l->db,
+            "INSERT OR REPLACE INTO preferences VALUES(1,?,?,?,?,?,?,?,?)");
+  sqlite3_bind_int(q, 1, s->shuffle);
+  sqlite3_bind_int(q, 2, s->repeat);
+  sqlite3_bind_text(q, 3, s->device, -1, SQLITE_STATIC);
+  sqlite3_bind_int(q, 4, s->replaygain);
+  sqlite3_bind_int(q, 5, s->resampler);
+  sqlite3_bind_int(q, 6, s->reduced_motion);
+  sqlite3_bind_int(q, 7, s->visualize);
+  sqlite3_bind_int(q, 8, s->offset_ms);
+  if (sqlite3_step(q) != SQLITE_DONE)
+    fprintf(stderr, "Could not persist playback preferences\n");
+  sqlite3_finalize(q);
   sqlite3_close(l->db);
   close(l->notify);
 }

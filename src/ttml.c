@@ -48,7 +48,7 @@ static bool segments(xmlNode *nodes, Line *l, size_t *length) {
       *length += bytes;
     } else if (n->type == XML_ELEMENT_NODE) {
       int64_t start = clock_value(n, "begin");
-      size_t index=l->count;
+      size_t index = l->count;
       if (start >= 0 && (!l->count || start >= l->words[l->count - 1].time)) {
         if (l->count >= 2048)
           return false;
@@ -56,11 +56,13 @@ static bool segments(xmlNode *nodes, Line *l, size_t *length) {
         if (!c)
           return false;
         l->words = c;
-        c[l->count++] = (Cue){.time=start,.byte=*length,.end=clock_value(n,"end")};
+        c[l->count++] =
+            (Cue){.time = start, .byte = *length, .end = clock_value(n, "end")};
       }
       if (!segments(n->children, l, length))
         return false;
-      if(index<l->count && l->words[index].time==start)l->words[index].end_byte=*length;
+      if (index < l->count && l->words[index].time == start)
+        l->words[index].end_byte = *length;
     }
   }
   return true;

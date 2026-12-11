@@ -1,6 +1,7 @@
 set -eu
 root=$(mktemp -d)
 export XDG_RUNTIME_DIR=$root XDG_CONFIG_HOME=$root/config XDG_DATA_HOME=$root/data
+export XDG_CACHE_HOME=$root/cache XDG_STATE_HOME=$root/state DBUS_SESSION_BUS_ADDRESS=unix:path=$root/no-bus
 app=$1
 trap '"$app" daemon stop >/dev/null 2>&1 || true; rm -rf "$root"' EXIT
 "$app" daemon start
@@ -16,7 +17,7 @@ PY
 }
 attach
 for _ in {1..50}; do "$app" daemon status 2>/dev/null || break; sleep .02; done
-! "$app" daemon status
+if "$app" daemon status; then exit 1; fi
 mkdir -p "$XDG_CONFIG_HOME/asdfg"
 echo 'continue_playback_after_close = true' >"$XDG_CONFIG_HOME/asdfg/config.toml"
 "$app" daemon start

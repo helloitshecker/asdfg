@@ -57,7 +57,7 @@ Lyrics *provider_get(ProviderContext *ctx, const State *s, const char *base,
                      const char *title_key, const char *artist_key,
                      const char *album_key, const char *duration_key,
                      DecodeResult decode) {
-  if (!*s->title || !*s->artist || time(NULL) < ctx->next_request)
+  if (!*s->title || !*s->artist)
     return NULL;
   CURL *c = curl_easy_init();
   if (!c)
@@ -72,6 +72,22 @@ Lyrics *provider_get(ProviderContext *ctx, const State *s, const char *base,
     snprintf(url, sizeof(url), "%s?%s=%s&%s=%s&%s=%s&%s=%lld", base, title_key,
              t, artist_key, a, album_key, b, duration_key,
              (long long)(s->duration_us / 1000000));
+    sqlite3_stmt *q = NULL;
+    if (ctx->cache &&
+        sqlite3_prepare_v2(
+            ctx->cache,
+            "SELECT body FROM responses WHERE url=? AND expires>unixepoch()",
+            -1, &q, NULL) == SQLITE_OK) {
+      sqlite3_bind_text(q, 1, url, -1, SQLITE_STATIC);
+      bool hit = sqlite3_step(q) == SQLITE_ROW;
+      if (hit && sqlite3_column_bytes(q, 0) > 0)
+        d = decode(sqlite3_column_blob(q, 0), sqlite3_column_bytes(q, 0), s);
+      sqlite3_finalize(q);
+      if (hit)
+        goto done;
+    }
+    if (time(NULL) < ctx->next_request)
+      goto done;
     curl_easy_setopt(c, CURLOPT_URL, url);
     curl_easy_setopt(c, CURLOPT_USERAGENT,
                      "asdfg/0.1 (https://github.com/helloitshecker/asdfg)");
@@ -97,8 +113,27 @@ Lyrics *provider_get(ProviderContext *ctx, const State *s, const char *base,
         ctx->next_request =
             time(NULL) + (delay > 0 && delay < INT_MAX ? delay : 60);
       }
+      if (ctx->cache && (status == 404 || (d && ctx->cache_positive))) {
+        sqlite3_exec(ctx->cache,
+                     "DELETE FROM responses WHERE expires<=unixepoch() OR "
+                     "rowid IN(SELECT rowid FROM responses ORDER BY expires "
+                     "DESC LIMIT -1 OFFSET 63)",
+                     NULL, NULL, NULL);
+        if (sqlite3_prepare_v2(
+                ctx->cache,
+                "INSERT OR REPLACE INTO responses VALUES(?,?,unixepoch()+?)",
+                -1, &q, NULL) == SQLITE_OK) {
+          sqlite3_bind_text(q, 1, url, -1, SQLITE_STATIC);
+          if (d)
+            sqlite3_bind_blob(q, 2, r.body, (int)r.size, SQLITE_STATIC);
+          sqlite3_bind_int(q, 3, d ? 86400 : 3600);
+          sqlite3_step(q);
+          sqlite3_finalize(q);
+        }
+      }
     }
   }
+done:
   free(r.body);
   curl_free(t);
   curl_free(a);

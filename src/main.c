@@ -1,9 +1,12 @@
 #include "player.h"
 #include <errno.h>
 #include <locale.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/pidfd.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <yyjson.h>
 
@@ -43,8 +46,12 @@ int main(int argc, char **argv) {
   }
   Request req = {0};
   bool start = true, json = false;
-  if (argc == 3 && !strcmp(argv[1], "background") &&
-      (!strcmp(argv[2], "on") || !strcmp(argv[2], "off"))) {
+  if (argc == 3 && !strcmp(argv[1], "device")) {
+    req.cmd = DEVICE;
+    if (strcmp(argv[2], "default"))
+      snprintf(req.path, sizeof(req.path), "%s", argv[2]);
+  } else if (argc == 3 && !strcmp(argv[1], "background") &&
+             (!strcmp(argv[2], "on") || !strcmp(argv[2], "off"))) {
     req.cmd = BACKGROUND;
     req.number = !strcmp(argv[2], "on");
   } else if (argc == 4 && !strcmp(argv[1], "eq") &&
@@ -140,6 +147,14 @@ int main(int argc, char **argv) {
     return 1;
   }
   State state;
+  int process = -1;
+  if (req.cmd == SHUTDOWN) {
+    struct ucred peer;
+    socklen_t len = sizeof(peer);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 &&
+        peer.uid == getuid())
+      process = pidfd_open(peer.pid, 0);
+  }
   if (exchange(fd, req, &state) < 0) {
     fputs("Playback daemon disconnected\n", stderr);
     return 1;
@@ -147,6 +162,18 @@ int main(int argc, char **argv) {
   if (state.error) {
     fprintf(stderr, "%s\n", state.message);
     return 1;
+  }
+  if (process >= 0) {
+    struct pollfd death = {process, POLLIN, 0};
+    int ret;
+    do
+      ret = poll(&death, 1, 10000);
+    while (ret < 0 && errno == EINTR);
+    close(process);
+    if (ret <= 0) {
+      fputs("Timed out waiting for daemon shutdown\n", stderr);
+      return 1;
+    }
   }
   if (req.cmd == QUEUE || req.cmd == BROWSE) {
     for (;;) {

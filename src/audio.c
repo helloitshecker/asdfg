@@ -1,11 +1,14 @@
 #include "audio.h"
+#include "gain.h"
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/opt.h>
 #include <libavutil/tx.h>
 #include <libswresample/swresample.h>
 #include <math.h>
 #include <pipewire/pipewire.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <spa/param/audio/format-utils.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -27,6 +30,11 @@ struct Audio {
   atomic_uint_fast64_t read, write, latency;
   int64_t start;
   float ring[CAP][2];
+  sem_t room;
+  bool semaphore, pw;
+  atomic_bool waiting;
+  atomic_uint_fast64_t tail;
+  Gain *gain;
   Bank bank, old, pending;
   pthread_mutex_t lock;
   bool initialized, dirty;
@@ -78,6 +86,12 @@ static void output(void *data) {
                      (uint64_t)(fmax(0, (double)timing.delay) *
                                 timing.rate.num * RATE / timing.rate.denom));
   atomic_store(&a->read, r + count);
+  if (count)
+    atomic_store(&a->tail, n - count);
+  else if (!atomic_load(&a->paused))
+    atomic_fetch_add(&a->tail, n);
+  if (count && atomic_exchange(&a->waiting, false))
+    sem_post(&a->room);
   pb->size = n;
   buf->chunk->offset = 0;
   buf->chunk->stride = 8;
@@ -109,6 +123,13 @@ static int convert(Audio *a, AVFrame *frame, int skip) {
   int n = swr_convert(a->swr, planes, bound,
                       frame ? (const uint8_t **)frame->extended_data : NULL,
                       samples);
+  if (a->gain && n > 0) {
+    int ret = gain_apply(a->gain, out, n);
+    if (ret < 0) {
+      av_free(out);
+      return ret;
+    }
+  }
   pthread_mutex_lock(&a->lock);
   if (a->dirty) {
     a->old = a->bank;
@@ -134,7 +155,11 @@ static int convert(Audio *a, AVFrame *frame, int skip) {
     uint64_t w = atomic_load(&a->write);
     size_t room = CAP - (w - atomic_load(&a->read));
     if (!room) {
-      usleep(5000);
+      atomic_store(&a->waiting, true);
+      if (w - atomic_load(&a->read) == CAP && !atomic_load(&a->cancel)) {
+        while (sem_wait(&a->room) < 0 && errno == EINTR) {
+        }
+      }
       continue;
     }
     size_t take = FFMIN(room, (size_t)(n - i));
@@ -223,6 +248,9 @@ Audio *audio_open(const char *path, int64_t start, bool paused, State *s) {
   if (pthread_mutex_init(&a->lock, NULL))
     goto fail;
   a->initialized = true;
+  if (sem_init(&a->room, 0, 0) < 0)
+    goto fail;
+  a->semaphore = true;
   a->bank = eq_design(&s->eq);
   if ((ret = av_tx_init(&a->fft, &a->transform, AV_TX_FLOAT_FFT, 0, 2048, NULL,
                         AV_TX_UNALIGNED)) < 0)
@@ -259,18 +287,29 @@ Audio *audio_open(const char *path, int64_t start, bool paused, State *s) {
   if ((ret = swr_alloc_set_opts2(&a->swr, &stereo, AV_SAMPLE_FMT_FLT, RATE,
                                  &a->codec->ch_layout, a->codec->sample_fmt,
                                  a->codec->sample_rate, 0, NULL)) < 0 ||
+      (ret = av_opt_set_int(a->swr, "filter_size", s->resampler ? 64 : 32, 0)) <
+          0 ||
       (ret = swr_init(a->swr)) < 0)
     goto fail;
+  if (s->replaygain && (ret = gain_open(&a->gain, a->format, a->index)) < 0)
+    goto fail;
   pw_init(NULL, NULL);
+  a->pw = true;
   a->loop = pw_thread_loop_new("audio-output", NULL);
   ret = AVERROR(EIO);
   if (!a->loop)
     goto fail;
-  a->stream = pw_stream_new_simple(
-      pw_thread_loop_get_loop(a->loop), "Music",
+  struct pw_properties *props =
       pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY,
-                        "Playback", PW_KEY_MEDIA_ROLE, "Music", NULL),
-      &events, a);
+                        "Playback", PW_KEY_MEDIA_ROLE, "Music", NULL);
+  if (!props) {
+    ret = AVERROR(ENOMEM);
+    goto fail;
+  }
+  if (s->device[0])
+    pw_properties_set(props, PW_KEY_TARGET_OBJECT, s->device);
+  a->stream = pw_stream_new_simple(pw_thread_loop_get_loop(a->loop), "Music",
+                                   props, &events, a);
   if (!a->stream)
     goto fail;
   uint8_t storage[512];
@@ -283,11 +322,11 @@ Audio *audio_open(const char *path, int64_t start, bool paused, State *s) {
       .position = {SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR}};
   const struct spa_pod *param =
       spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &info);
-  if ((ret = pw_stream_connect(a->stream, PW_DIRECTION_OUTPUT, PW_ID_ANY,
-                               PW_STREAM_FLAG_AUTOCONNECT |
-                                   PW_STREAM_FLAG_MAP_BUFFERS |
-                                   PW_STREAM_FLAG_RT_PROCESS,
-                               &param, 1)) < 0 ||
+  if ((ret = pw_stream_connect(
+           a->stream, PW_DIRECTION_OUTPUT, PW_ID_ANY,
+           (paused ? PW_STREAM_FLAG_INACTIVE : 0) | PW_STREAM_FLAG_AUTOCONNECT |
+               PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS,
+           &param, 1)) < 0 ||
       (ret = pw_thread_loop_start(a->loop)) < 0)
     goto fail;
   a->running = true;
@@ -302,9 +341,11 @@ Audio *audio_open(const char *path, int64_t start, bool paused, State *s) {
     snprintf(fields[i], 256, "%s", entry ? entry->value : "");
   }
   s->duration_us = FFMAX(0, a->format->duration);
-  snprintf(s->format, sizeof(s->format),
-           "%s · %d Hz · %d ch → float stereo · 48000 Hz", decoder->name,
-           a->codec->sample_rate, a->codec->ch_layout.nb_channels);
+  snprintf(
+      s->format, sizeof(s->format),
+      "%s · %d Hz · %d ch · %lld kb/s → F32 stereo · 48 kHz%s", decoder->name,
+      a->codec->sample_rate, a->codec->ch_layout.nb_channels,
+      (long long)a->format->bit_rate / 1000, a->gain ? " · ReplayGain" : "");
   ret = pthread_create(&a->worker, NULL, decode, a);
   if (ret) {
     ret = AVERROR(ret);
@@ -322,6 +363,8 @@ void audio_close(Audio *a) {
   if (!a)
     return;
   atomic_store(&a->cancel, true);
+  if (a->semaphore)
+    sem_post(&a->room);
   if (a->running)
     pw_thread_loop_stop(a->loop);
   if (a->spawned)
@@ -332,13 +375,25 @@ void audio_close(Audio *a) {
     pw_thread_loop_destroy(a->loop);
   if (a->initialized)
     pthread_mutex_destroy(&a->lock);
+  if (a->semaphore)
+    sem_destroy(&a->room);
+  if (a->pw)
+    pw_deinit();
+  gain_close(a->gain);
   av_tx_uninit(&a->fft);
   swr_free(&a->swr);
   avcodec_free_context(&a->codec);
   avformat_close_input(&a->format);
   free(a);
 }
-void audio_pause(Audio *a, bool paused) { atomic_store(&a->paused, paused); }
+void audio_pause(Audio *a, bool paused) {
+  atomic_store(&a->paused, paused);
+  pw_thread_loop_lock(a->loop);
+  int ret = pw_stream_set_active(a->stream, !paused);
+  pw_thread_loop_unlock(a->loop);
+  if (ret < 0)
+    atomic_store(&a->failure, ret);
+}
 void audio_volume(Audio *a, int volume) { atomic_store(&a->volume, volume); }
 bool audio_snapshot(Audio *a, State *s) {
   if (atomic_load(&a->captured)) {
@@ -367,7 +422,8 @@ bool audio_snapshot(Audio *a, State *s) {
     av_strerror(error, s->message, sizeof(s->message));
     return false;
   }
-  return !(atomic_load(&a->done) && frames == atomic_load(&a->write));
+  return !(atomic_load(&a->done) && frames == atomic_load(&a->write) &&
+           atomic_load(&a->tail) >= latency);
 }
 void audio_eq(Audio *a, const Equalizer *eq) {
   Bank bank = eq_design(eq);

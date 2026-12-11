@@ -35,7 +35,13 @@ enum command {
   BACKGROUND,
   ALBUMS,
   ALBUM_TRACKS,
-  DETAIL
+  DETAIL,
+  DEVICE,
+  REPLAYGAIN,
+  RESAMPLER,
+  MOTION,
+  SPECTRUM,
+  LYRIC_OFFSET
 };
 typedef struct {
   uint32_t version, id, cmd;
@@ -57,6 +63,8 @@ typedef struct {
   float spectrum[32];
   char format[128];
   int32_t shuffle, repeat, background;
+  int32_t replaygain, resampler, reduced_motion, visualize, offset_ms;
+  char device[256];
 } State;
 int endpoint(bool server);
 int connect_daemon(bool start);

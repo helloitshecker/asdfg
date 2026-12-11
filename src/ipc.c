@@ -1,3 +1,4 @@
+#include "paths.h"
 #include "player.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -81,6 +82,21 @@ int connect_daemon(bool start) {
       if (dup2(null, i) < 0)
         _exit(1);
     close(null);
+    char path[PATH_MAX];
+    if (app_path(STATE_HOME, "daemon.log", true, path) == 0) {
+      int log = open(
+          path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+      if (log >= 0) {
+        struct stat st;
+        if (fstat(log, &st) == 0 && S_ISREG(st.st_mode)) {
+          if (st.st_size > 2 * 1024 * 1024 && ftruncate(log, 0) < 0)
+            _exit(1);
+          if (dup2(log, STDERR_FILENO) < 0)
+            _exit(1);
+        }
+        close(log);
+      }
+    }
     _exit(serve(ready[1]));
   }
   close(ready[1]);
