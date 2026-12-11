@@ -33,7 +33,27 @@ with tempfile.TemporaryDirectory() as temp:
             time.sleep(.025)
         else:
             raise AssertionError("track missing from full-text search")
+        added = music / "Second Wind.wav"
+        with wave.open(str(added), "wb") as stream:
+            stream.setparams((1, 2, 44100, 0, "NONE", ""))
+            stream.writeframes(bytes(44100 * 2))
+        for attempt in range(80):
+            if "Second Wind" in run("library", "Second"):
+                break
+            time.sleep(.05)
+        else:
+            raise AssertionError("inotify did not trigger an incremental scan")
         run("add", str(song))
+        added = music / "Second Wind.wav"
+        with wave.open(str(added), "wb") as stream:
+            stream.setparams((1, 2, 44100, 0, "NONE", ""))
+            stream.writeframes(bytes(44100 * 2))
+        for attempt in range(80):
+            if "Second Wind" in run("library", "Second"):
+                break
+            time.sleep(.05)
+        else:
+            raise AssertionError("inotify did not trigger an incremental scan")
         run("add", str(song))
         assert run("queue").count("Silver Lake.wav") == 2
         run("volume", "37")
@@ -46,7 +66,7 @@ with tempfile.TemporaryDirectory() as temp:
         run("library", "scan", str(music))
         run("daemon", "stop")
         with sqlite3.connect(root / "asdfg/library.sqlite3") as db:
-            assert db.execute("SELECT count(*) FROM tracks").fetchone() == (1,)
+            assert db.execute("SELECT count(*) FROM tracks").fetchone() == (2,)
             assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
     finally:
         subprocess.run([binary, "daemon", "stop"], env=env, capture_output=True)

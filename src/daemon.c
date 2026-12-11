@@ -4,6 +4,7 @@
 #include "lyrics.h"
 #include "mpris.h"
 #include "player.h"
+#include "theme.h"
 #include <ctype.h>
 #include <errno.h>
 #include <poll.h>
@@ -25,7 +26,7 @@ int serve(int ready) {
   struct sigaction action = {.sa_handler = terminate};
   sigaction(SIGTERM, &action, NULL);
   sigaction(SIGINT, &action, NULL);
-  struct pollfd slots[67];
+  struct pollfd slots[68];
   bool interactive[65] = {0};
   for (size_t i = 0; i < 65; i++)
     slots[i] = (struct pollfd){.fd = -1, .events = POLLIN};
@@ -46,6 +47,7 @@ int serve(int ready) {
   if (!fetcher)
     return 1;
   slots[66] = (struct pollfd){.fd = fetcher_fd(fetcher), .events = POLLIN};
+  slots[67] = (struct pollfd){.fd = library.inotify, .events = POLLIN};
   if (ready >= 0) {
     if (write(ready, "1", 1) != 1)
       return 1;
@@ -55,11 +57,27 @@ int serve(int ready) {
   Audio *audio = NULL;
   Desktop *desktop = desktop_start();
   State broadcast = {0};
+  int64_t rescan_at = 0;
   while (!ending) {
-    if (poll(slots, 67, audio && state.playing ? 150 : -1) < 0) {
+    int timeout = audio && state.playing ? 150 : -1;
+    if (rescan_at) {
+      int64_t wait = rescan_at - monotonic_ms();
+      if (wait < 0)
+        wait = 0;
+      if (timeout < 0 || wait < timeout)
+        timeout = (int)wait;
+    }
+    if (poll(slots, 68, timeout) < 0) {
       if (errno == EINTR)
         continue;
       return 1;
+    }
+    if (slots[67].revents && library_watch_drain(&library))
+      rescan_at = monotonic_ms() + 500;
+    if (rescan_at && monotonic_ms() >= rescan_at) {
+      rescan_at = 0;
+      if (library_rescan(&library) == 0)
+        state.scanning = 1;
     }
     bool advance = false;
     if (slots[65].revents) {

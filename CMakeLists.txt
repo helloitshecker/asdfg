@@ -50,6 +50,11 @@ target_link_libraries(asdfg PRIVATE PkgConfig::DB)
 target_link_libraries(asdfg PRIVATE PkgConfig::GRAPHICS)
 target_link_libraries(asdfg PRIVATE PkgConfig::AUDIO Threads::Threads m)
 install(TARGETS asdfg)
+include(GNUInstallDirs)
+install(FILES docs/asdfg.1 DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
+install(FILES README.md LICENSE docs/ARCHITECTURE.md docs/DESIGN.md docs/AUDIO.md
+              docs/IPC.md docs/LYRICS.md docs/ROADMAP.md
+        DESTINATION ${CMAKE_INSTALL_DOCDIR})
 enable_testing()
 add_test(NAME catalog COMMAND python3 ${PROJECT_SOURCE_DIR}/tests/catalog.py $<TARGET_FILE:asdfg>)
 add_test(NAME lifecycle COMMAND bash ${PROJECT_SOURCE_DIR}/tests/lifecycle.sh $<TARGET_FILE:asdfg>)

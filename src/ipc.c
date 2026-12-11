@@ -108,7 +108,15 @@ int connect_daemon(bool start) {
   while (read(ready[0], &byte, 1) < 0 && errno == EINTR) {
   }
   close(ready[0]);
-  return endpoint(false);
+  // Another client may be finishing startup; give the socket a short grace
+  // period instead of reporting a spurious failure.
+  for (int attempt = 0; attempt < 100; attempt++) {
+    fd = endpoint(false);
+    if (fd >= 0)
+      return fd;
+    usleep(10000);
+  }
+  return -1;
 }
 
 int exchange(int fd, Request request, State *reply) {

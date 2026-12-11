@@ -1,0 +1,94 @@
+.TH ASDFG 1 "December 2026" "asdfg 0.1.0" "User Commands"
+.SH NAME
+asdfg \- native terminal music player
+.SH SYNOPSIS
+.B asdfg
+[\fIOPTIONS\fR]
+.br
+.B asdfg
+\fICOMMAND\fR [\fIARGUMENT\fR]
+.SH DESCRIPTION
+.B asdfg
+plays local audio through PipeWire and presents a keyboard-driven Notcurses
+interface with album artwork, artwork-derived colour, synchronized lyrics, a
+library and a parametric equalizer. Without a command it opens the interface.
+Playback runs in a detached daemon that stops when the last interactive
+interface disconnects, unless background playback is enabled.
+.SH COMMANDS
+.TP
+.B play \fIPATH\fR
+Play a file, or index and play a directory.
+.TP
+.B pause, resume, toggle, stop
+Control transport.
+.TP
+.B next, previous
+Move through the queue.
+.TP
+.B seek \fI+SECONDS\fR
+Seek relative to the current position.
+.TP
+.B volume \fI0..100\fR
+Set software volume.
+.TP
+.B status [--json]
+Print playback state.
+.TP
+.B queue [clear]
+List or clear the playback queue.
+.TP
+.B library scan [\fIDIRECTORY\fR]
+Index a directory tree and wait for completion. The default is
+.IR "$HOME/Music" .
+.TP
+.B library [\fIQUERY\fR]
+Search the indexed collection.
+.TP
+.B favourites, recent, favourite
+List favourites, list history, or toggle the current track's favourite state.
+.TP
+.B add \fIPATH\fR
+Append a track to the queue.
+.TP
+.B lyrics fetch
+Repeat lyric retrieval for the current track.
+.TP
+.B eq import \fIPRESET\fR
+Import an AutoEQ parametric preset. \fBeq flat\fR and \fBeq bypass\fR reset or
+toggle processing.
+.TP
+.B device \fINODE\fR
+Select a PipeWire target node, or \fBdefault\fR.
+.TP
+.B background on|off
+Persist the choice to keep playing after the interface exits.
+.TP
+.B daemon start|stop|status
+Manage the playback daemon.
+.TP
+.B --about
+Print version and authorship information.
+.SH CONFIGURATION
+.B $XDG_CONFIG_HOME/asdfg/config.toml
+recognises
+.BR continue_playback_after_close " = true|false."
+The catalogue, queue, equalizer and session live in
+.BR $XDG_DATA_HOME/asdfg/library.sqlite3 .
+.SH KEYS
+Space toggles playback; left/right seeks; up/down navigates; Enter activates;
+Escape goes back; B is the album grid; T is tracks/search; U is the queue; L is
+lyrics; E is the equalizer; S is settings; I edits lyrics; N/P change track;
+F/H open favourites/history; / searches; Ctrl+K opens the command palette; ?
+shows context help; Q quits. Ctrl+Up/Down reorders the queue.
+.SH ENVIRONMENT
+.BR XDG_RUNTIME_DIR ,
+.BR XDG_CONFIG_HOME ,
+.BR XDG_DATA_HOME ,
+.BR XDG_CACHE_HOME ,
+.BR XDG_STATE_HOME .
+.SH EXIT STATUS
+0 on success, 1 on operational failure, 2 on a malformed command.
+.SH SEE ALSO
+.BR pipewire (1),
+.BR ffmpeg (1),
+.BR sqlite3 (1)

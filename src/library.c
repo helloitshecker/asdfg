@@ -3,10 +3,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libavformat/avformat.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -71,6 +73,8 @@ int library_open(Library *l, State *s) {
           "FROM search WHERE rowid=old.id; INSERT INTO "
           "search(rowid,title,artist,album) "
           "VALUES(new.id,new.title,new.artist,new.album); END;"
+          "CREATE TRIGGER IF NOT EXISTS td AFTER DELETE ON tracks BEGIN DELETE "
+          "FROM search WHERE rowid=old.id; END;"
           "CREATE TABLE IF NOT EXISTS queue(id INTEGER PRIMARY KEY,path TEXT "
           "NOT NULL);"
           "CREATE TABLE IF NOT EXISTS session(id INTEGER PRIMARY KEY,track "
@@ -78,6 +82,7 @@ int library_open(Library *l, State *s) {
           "INTEGER,volume INTEGER,cursor INTEGER);"
           "CREATE TABLE IF NOT EXISTS equalizer(slot INTEGER PRIMARY KEY,hz "
           "REAL,gain REAL,q REAL,type INTEGER,preamp REAL,bypass INTEGER);"
+          "CREATE TABLE IF NOT EXISTS roots(path TEXT PRIMARY KEY);"
           "CREATE TABLE IF NOT EXISTS preferences(id INTEGER PRIMARY "
           "KEY,shuffle INTEGER,repeat INTEGER,device TEXT,replaygain "
           "INTEGER,resampler INTEGER,reduced INTEGER,visualize "
@@ -98,8 +103,15 @@ int library_open(Library *l, State *s) {
       return -1;
   }
   sqlite3_finalize(columns);
+  if (sql(l->db, "CREATE TABLE IF NOT EXISTS roots(path TEXT PRIMARY KEY)") < 0)
+    return -1;
+  l->inotify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
   sqlite3_stmt *q =
-      query(l->db, "SELECT track,title,artist,album,pos,duration,volume,cursor "
+      query(l->db, "SELECT path FROM roots ORDER BY path LIMIT 8");
+  while (l->root_count < 8 && sqlite3_step(q) == SQLITE_ROW)
+    copy_column(q, 0, l->roots[l->root_count++], PATH_MAX);
+  sqlite3_finalize(q);
+  q = query(l->db, "SELECT track,title,artist,album,pos,duration,volume,cursor "
                    "FROM session WHERE id=1");
   if (sqlite3_step(q) == SQLITE_ROW) {
     copy_column(q, 0, s->track, sizeof(s->track));
@@ -192,6 +204,8 @@ void library_close(Library *l, const State *s) {
   sqlite3_finalize(q);
   sqlite3_close(l->db);
   close(l->notify);
+  if (l->inotify >= 0)
+    close(l->inotify);
 }
 static bool supported(const char *name) {
   const char *ext = strrchr(name, '.');
@@ -222,6 +236,12 @@ static int index_file(sqlite3 *db, const char *path, const struct stat *st) {
   sqlite3_finalize(q);
   if (same)
     return 0;
+  sqlite3_stmt *seen = query(db, "INSERT OR IGNORE INTO seen(path) VALUES(?)");
+  if (seen) {
+    sqlite3_bind_text(seen, 1, path, -1, SQLITE_STATIC);
+    sqlite3_step(seen);
+    sqlite3_finalize(seen);
+  }
   AVFormatContext *f = NULL;
   AVDictionary *opts = NULL;
   av_dict_set(&opts, "protocol_whitelist", "file", 0);
@@ -258,6 +278,10 @@ static int index_file(sqlite3 *db, const char *path, const struct stat *st) {
 static int walk(Library *l, sqlite3 *db, const char *dir, unsigned depth) {
   if (depth >= 64)
     return 0;
+  if (l->inotify >= 0)
+    inotify_add_watch(l->inotify, dir,
+                      IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO |
+                          IN_CLOSE_WRITE | IN_ATTRIB | IN_ONLYDIR);
   DIR *d = opendir(dir);
   if (!d)
     return -1;
@@ -288,7 +312,23 @@ static void *scan_thread(void *data) {
   int result = -1;
   if (sqlite3_open(l->file, &db) == SQLITE_OK) {
     sqlite3_busy_timeout(db, 2000);
-    result = walk(l, db, l->root, 0);
+    result = 0;
+    sqlite3_exec(db, "CREATE TEMP TABLE seen(path TEXT PRIMARY KEY)", NULL,
+                 NULL, NULL);
+    for (int i = 0; i < l->scan_root_count && result == 0; i++) {
+      sqlite3_exec(db, "DELETE FROM seen", NULL, NULL, NULL);
+      result = walk(l, db, l->scan_roots[i], 0);
+      if (result == 0) {
+        sqlite3_stmt *prune = query(
+            db, "DELETE FROM tracks WHERE substr(path,1,length(?1)+1)=?1||'/' "
+                "AND path NOT IN (SELECT path FROM seen)");
+        if (prune) {
+          sqlite3_bind_text(prune, 1, l->scan_roots[i], -1, SQLITE_STATIC);
+          sqlite3_step(prune);
+          sqlite3_finalize(prune);
+        }
+      }
+    }
   }
   sqlite3_close(db);
   eventfd_write(l->notify, result == 0 ? 1 : 2);
@@ -299,7 +339,22 @@ int library_scan(Library *l, const char *dir, bool autoplay) {
   if (l->scanning || *dir != '/' || stat(dir, &st) < 0 || !S_ISDIR(st.st_mode))
     return -1;
   strcpy(l->root, dir);
+  strcpy(l->scan_roots[0], dir);
+  l->scan_root_count = 1;
   l->autoplay = autoplay;
+  bool known = false;
+  for (int i = 0; i < l->root_count; i++)
+    known |= !strcmp(l->roots[i], dir);
+  if (!known && l->root_count < 8) {
+    strcpy(l->roots[l->root_count++], dir);
+    sqlite3_stmt *q =
+        query(l->db, "INSERT OR IGNORE INTO roots(path) VALUES(?)");
+    if (q) {
+      sqlite3_bind_text(q, 1, dir, -1, SQLITE_STATIC);
+      sqlite3_step(q);
+      sqlite3_finalize(q);
+    }
+  }
   if (pthread_create(&l->worker, NULL, scan_thread, l) != 0)
     return -1;
   l->scanning = true;
@@ -330,6 +385,40 @@ int library_finish(Library *l) {
   }
   l->cursor = 0;
   return 1;
+}
+int library_rescan(Library *l) {
+  if (l->scanning || l->root_count == 0)
+    return -1;
+  l->scan_root_count = l->root_count;
+  memcpy(l->scan_roots, l->roots, sizeof(l->scan_roots));
+  l->autoplay = false;
+  if (pthread_create(&l->worker, NULL, scan_thread, l) != 0)
+    return -1;
+  l->scanning = true;
+  return 0;
+}
+bool library_watch_drain(Library *l) {
+  if (l->inotify < 0)
+    return false;
+  char buffer[8192] __attribute__((aligned(__alignof__(struct inotify_event))));
+  bool changed = false;
+  for (;;) {
+    ssize_t n = read(l->inotify, buffer, sizeof(buffer));
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      return changed;
+    }
+    if (!n)
+      return changed;
+    for (char *p = buffer; p < buffer + n;) {
+      struct inotify_event *event = (struct inotify_event *)p;
+      if (event->mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO |
+                         IN_CLOSE_WRITE | IN_ATTRIB | IN_Q_OVERFLOW))
+        changed = true;
+      p += sizeof(*event) + event->len;
+    }
+  }
 }
 int library_page(Library *l, const Request *r, State *s) {
   const char *stmt =
