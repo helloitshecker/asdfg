@@ -66,6 +66,7 @@ int serve(int ready) {
   State state = {.version = 1, .volume = 80};
   int leases = 0;
   Audio *audio = NULL;
+  State broadcast = {0};
   while (!ending) {
     if (poll(slots, 65, audio && state.playing ? 150 : -1) < 0) {
       if (errno == EINTR)
@@ -179,6 +180,16 @@ int serve(int ready) {
         if (!--leases && !background_setting())
           ending = 1;
       }
+    }
+    State update = state;
+    update.id = 0;
+    if (memcmp(&update, &broadcast, sizeof(update))) {
+      broadcast = update;
+      for (size_t i = 1; i < 65; i++)
+        if (interactive[i])
+          if (send(slots[i].fd, &update, sizeof(update), MSG_NOSIGNAL) !=
+              sizeof(update))
+            shutdown(slots[i].fd, SHUT_RDWR);
     }
   }
   audio_close(audio);

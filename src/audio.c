@@ -248,6 +248,16 @@ Audio *audio_open(const char *path, int64_t start, bool paused, State *s) {
     goto fail;
   }
   a->spawned = true;
+  const char *tags[] = {"title", "artist", "album"};
+  char *fields[] = {s->title, s->artist, s->album};
+  for (int i = 0; i < 3; i++) {
+    AVDictionaryEntry *entry =
+        av_dict_get(a->format->metadata, tags[i], NULL, 0);
+    if (!entry)
+      entry =
+          av_dict_get(a->format->streams[a->index]->metadata, tags[i], NULL, 0);
+    snprintf(fields[i], 256, "%s", entry ? entry->value : "");
+  }
   s->duration_us = FFMAX(0, a->format->duration);
   return a;
 fail:

@@ -43,7 +43,20 @@ int main(int argc, char **argv) {
   }
   Request req = {0};
   bool start = true, json = false;
-  if (argc == 3 && !strcmp(argv[1], "daemon")) {
+  if (argc == 1) {
+    if (!isatty(0) || !isatty(1)) {
+      fputs("An interactive terminal is required\n", stderr);
+      return 2;
+    }
+    int session = connect_daemon(true);
+    if (session < 0) {
+      perror("Playback daemon");
+      return 1;
+    }
+    int result = interface_run(session);
+    close(session);
+    return result;
+  } else if (argc == 3 && !strcmp(argv[1], "daemon")) {
     if (!strcmp(argv[2], "stop")) {
       req.cmd = SHUTDOWN;
       start = false;
