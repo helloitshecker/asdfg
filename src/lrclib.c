@@ -53,7 +53,10 @@ Lyrics *lrclib_decode(const char *body, size_t size, const State *s) {
   yyjson_doc_free(json);
   return d;
 }
-Lyrics *lrclib_lookup(ProviderContext *ctx, const State *s) {
+Lyrics *provider_get(ProviderContext *ctx, const State *s, const char *base,
+                     const char *title_key, const char *artist_key,
+                     const char *album_key, const char *duration_key,
+                     DecodeResult decode) {
   if (!*s->title || !*s->artist || time(NULL) < ctx->next_request)
     return NULL;
   CURL *c = curl_easy_init();
@@ -66,10 +69,9 @@ Lyrics *lrclib_lookup(ProviderContext *ctx, const State *s) {
   Response r = {0};
   if (t && a && b) {
     char url[4096];
-    snprintf(url, sizeof(url),
-             "https://lrclib.net/api/"
-             "get?track_name=%s&artist_name=%s&album_name=%s&duration=%lld",
-             t, a, b, (long long)(s->duration_us / 1000000));
+    snprintf(url, sizeof(url), "%s?%s=%s&%s=%s&%s=%s&%s=%lld", base, title_key,
+             t, artist_key, a, album_key, b, duration_key,
+             (long long)(s->duration_us / 1000000));
     curl_easy_setopt(c, CURLOPT_URL, url);
     curl_easy_setopt(c, CURLOPT_USERAGENT,
                      "asdfg/0.1 (https://github.com/helloitshecker/asdfg)");
@@ -88,7 +90,7 @@ Lyrics *lrclib_lookup(ProviderContext *ctx, const State *s) {
       curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
       curl_easy_getinfo(c, CURLINFO_CONTENT_TYPE, &mime);
       if (status == 200 && mime && !strncasecmp(mime, "application/json", 16))
-        d = lrclib_decode(r.body, r.size, s);
+        d = decode(r.body, r.size, s);
       if (status == 429 || status == 503) {
         curl_off_t delay = 0;
         curl_easy_getinfo(c, CURLINFO_RETRY_AFTER, &delay);
@@ -103,4 +105,8 @@ Lyrics *lrclib_lookup(ProviderContext *ctx, const State *s) {
   curl_free(b);
   curl_easy_cleanup(c);
   return d;
+}
+Lyrics *lrclib_lookup(ProviderContext *c, const State *s) {
+  return provider_get(c, s, "https://lrclib.net/api/get", "track_name",
+                      "artist_name", "album_name", "duration", lrclib_decode);
 }

@@ -202,7 +202,10 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
       label(p, rows / 2, x, w, prefix, accent, true);
     }
     label(p, rows / 2 + 3, x, w, s->lyric[2], 0xa396a9, false);
-    label(p, rows - 2, x, w, s->source, accent, false);
+    label(p, rows - 4, x, w, s->credit[0] ? s->credit : s->source, accent,
+          false);
+    label(p, rows - 3, x, w, s->song_url, accent, false);
+    label(p, rows - 2, x, w, s->curator_url, accent, false);
   } else if (view) {
     if (!page->count)
       label(p, 4, x, w,

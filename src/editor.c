@@ -170,7 +170,7 @@ static void stamp_word(Editor *e, int64_t us) {
       edit(e);
       if (!e->word)
         r->time = us;
-      r->words[e->word++] = (Cue){us, (size_t)(p - r->text)};
+      r->words[e->word++] = (Cue){.time=us,.byte=(size_t)(p - r->text)};
       r->count = e->word;
       return;
     }

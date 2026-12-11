@@ -2,6 +2,10 @@
 #include <assert.h>
 #include <string.h>
 int main(void) {
+  Lyrics *rich=ttml_parse("<tt><body><p begin='0:01.125' end='2s'><span begin='0:01.125' end='1.625s'>Moon</span> glow</p></body></tt>");
+  assert(rich && rich->lines[0].time==1125000 && rich->lines[0].words[0].end==1625000);
+  assert(!strcmp(rich->lines[0].text,"Moon glow"));lyrics_free(rich);
+  assert(!ttml_parse("<!DOCTYPE tt><tt/>"));
   Lyrics *d = lyrics_parse("[offset:10]\n[01:00.25]later\n[00:00.50]<00:00.500>"
                            "Moon <00:01.125>rises\n");
   assert(d && d->count == 2 && lyrics_at(d, 489999) == -1 &&

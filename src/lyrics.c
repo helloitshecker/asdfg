@@ -56,7 +56,7 @@ static bool append(Lyrics *d, const char *p, int64_t time) {
       if (!c)
         return false;
       line->words = c;
-      c[line->count++] = (Cue){word, len};
+      c[line->count++] = (Cue){.time = word, .byte = len};
     } else
       line->text[len++] = *p++;
   }
@@ -138,5 +138,18 @@ size_t lyrics_highlight(const Line *l, int64_t us) {
   size_t i = 0;
   while (i < l->count && l->words[i].time <= us)
     i++;
-  return !i ? 0 : i < l->count ? l->words[i].byte : strlen(l->text);
+  if (!i)
+    return 0;
+  Cue cue = l->words[i - 1];
+  size_t limit = i < l->count ? l->words[i].byte : strlen(l->text);
+  if (cue.end > cue.time && us < cue.end) {
+    if(cue.end_byte>=cue.byte && cue.end_byte<limit)limit=cue.end_byte;
+    size_t byte =
+        cue.byte + (size_t)((limit - cue.byte) *
+                            ((us - cue.time) / (double)(cue.end - cue.time)));
+    while (byte > cue.byte && ((unsigned char)l->text[byte] & 0xc0) == 0x80)
+      --byte;
+    return byte;
+  }
+  return limit;
 }

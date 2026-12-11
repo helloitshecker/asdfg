@@ -51,6 +51,7 @@ typedef struct {
   int64_t ids[8];
   char items[8][192];
   char lyric[3][384], source[48];
+  char credit[128], song_url[160], curator_url[192];
   int32_t lit;
   Equalizer eq;
   float spectrum[32];

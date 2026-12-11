@@ -37,7 +37,7 @@ static Lyrics *sidecar(const char *path, const char *ext) {
     char *text = malloc(st.st_size + 1);
     if (text && read(fd, text, st.st_size) == st.st_size) {
       text[st.st_size] = 0;
-      d = lyrics_parse(text);
+      d = !strcmp(ext, ".ttml") ? ttml_parse(text) : lyrics_parse(text);
     }
     free(text);
   }
@@ -65,6 +65,7 @@ static Lyrics *embedded(const char *path) {
 static void *retrieve(void *data) {
   Fetcher *f = data;
   ProviderContext ctx = {.generation = &f->generation};
+  ProviderContext providers[3] = {ctx, ctx, ctx};
   pthread_mutex_lock(&f->lock);
   while (!f->stop) {
     if (ctx.expected == atomic_load(&f->generation)) {
@@ -81,14 +82,38 @@ static void *retrieve(void *data) {
       if (!d)
         d = sidecar(request.track, ".lrc");
       if (!d)
+        d = sidecar(request.track, ".ttml");
+      if (!d)
         d = sidecar(request.track, ".txt");
       if (!d) {
         source = "Embedded lyrics";
         d = embedded(request.track);
       }
       if (!d) {
-        source = "LRCLIB";
-        d = lrclib_lookup(&ctx, &request);
+        const char *names[] = {"LRCLIB", "Unison", "Better Lyrics"};
+        Lyrics *(*lookup[])(ProviderContext *, const State *) = {
+            lrclib_lookup, unison_lookup, better_lookup};
+        int best = -1;
+        for (int i = 0; i < 3 && ctx.expected == atomic_load(&f->generation);
+             i++) {
+          providers[i].expected = ctx.expected;
+          Lyrics *candidate = lookup[i](&providers[i], &request);
+          if (!candidate)
+            continue;
+          int score = candidate->synced ? 10 : 0;
+          for (size_t k = 0; k < candidate->count; k++)
+            if (candidate->lines[k].count) {
+              score += 20;
+              break;
+            }
+          if (score > best) {
+            best = score;
+            lyrics_free(d);
+            d = candidate;
+            source = names[i];
+          } else
+            lyrics_free(candidate);
+        }
       }
     }
     pthread_mutex_lock(&f->lock);
@@ -147,6 +172,10 @@ void fetcher_update(Fetcher *f, State *s) {
   }
   pthread_mutex_unlock(&f->lock);
   Lyrics *d = f->active;
+  snprintf(s->credit, sizeof(s->credit), "%s", d ? d->credit : "");
+  snprintf(s->song_url, sizeof(s->song_url), "%s", d ? d->song_url : "");
+  snprintf(s->curator_url, sizeof(s->curator_url), "%s",
+           d ? d->curator_url : "");
   snprintf(s->source, sizeof(s->source), "%s", f->active_source);
   int line = lyrics_at(d, s->position_us);
   if (d && !d->synced)
