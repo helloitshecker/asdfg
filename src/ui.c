@@ -57,12 +57,13 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
   ncplane_gradient(p, 0, 0, rows, cols, " ", 0, corners[0], corners[1],
                    corners[2], corners[3]);
   label(p, 1, x, w,
-        help             ? "REFERENCE"
-        : view == BROWSE ? "COLLECTION"
-        : view == QUEUE  ? "UP NEXT"
-        : view == FETCH  ? "LYRICS"
-        : view == EQ     ? "FREQUENCY RESPONSE"
-                         : "NOW PLAYING",
+        help                 ? "REFERENCE"
+        : view == BROWSE     ? "COLLECTION"
+        : view == QUEUE      ? "UP NEXT"
+        : view == FETCH      ? "LYRICS"
+        : view == EQ         ? "FREQUENCY RESPONSE"
+        : view == BACKGROUND ? "SETTINGS"
+                             : "NOW PLAYING",
         accent, true);
   if (help) {
     const char *keys[] = {
@@ -72,6 +73,21 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
         "Q          Close interface"};
     for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++)
       label(p, 4 + (int)i * 2, x, w, keys[i], 0xece4fb, false);
+  } else if (view == BACKGROUND) {
+    const char *names[] = {"Continue playback after closing the interface",
+                           "Shuffle", "Repeat", "Audio output"};
+    const char *values[] = {
+        s->background ? "On" : "Off", s->shuffle ? "On" : "Off",
+        s->repeat == 1   ? "Track"
+        : s->repeat == 2 ? "Queue"
+                         : "Off",
+        s->format[0] ? s->format : "PipeWire · 48000 Hz · float stereo"};
+    for (int i = 0; i < 4; i++) {
+      int y = 4 + i * 3;
+      label(p, y, x, w, names[i], i == selected ? accent : 0xc9bbce,
+            i == selected);
+      label(p, y + 1, x + 2, w - 2, values[i], 0xf6ecfa, false);
+    }
   } else if (view == EQ) {
     Bank bank = eq_design(&s->eq);
     int mid = rows / 2, h = rows > 12 ? (rows - 9) / 2 : 1;
@@ -209,6 +225,12 @@ int interface_run(int fd) {
           continue;
         Request cmd = {0};
         switch (key) {
+        case 's':
+        case 'S':
+          view = BACKGROUND;
+          selected = 0;
+          help = false;
+          break;
         case 'q':
         case 'Q':
           quit = true;
@@ -250,6 +272,10 @@ int interface_run(int fd) {
           break;
         case NCKEY_UP:
         case NCKEY_DOWN:
+          if (view == BACKGROUND) {
+            selected = (selected + 4 + (key == NCKEY_UP ? -1 : 1)) % 4;
+            break;
+          }
           if (view == EQ && selected < s.eq.count) {
             cmd.cmd = EQ;
             cmd.number = selected;
@@ -278,6 +304,21 @@ int interface_run(int fd) {
           break;
         case NCKEY_ENTER:
         case '\n':
+          if (view == BACKGROUND) {
+            if (selected == 0) {
+              cmd.cmd = BACKGROUND;
+              cmd.number = !s.background;
+            }
+            if (selected == 1) {
+              cmd.cmd = SHUFFLE;
+              cmd.number = !s.shuffle;
+            }
+            if (selected == 2) {
+              cmd.cmd = REPEAT;
+              cmd.number = (s.repeat + 1) % 3;
+            }
+            break;
+          }
           if (view != BROWSE || !page.count)
             continue;
           cmd.cmd = PICK;

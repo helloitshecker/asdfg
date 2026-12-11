@@ -1,6 +1,8 @@
 #include "audio.h"
+#include "config.h"
 #include "library.h"
 #include "lyrics.h"
+#include "mpris.h"
 #include "player.h"
 #include <ctype.h>
 #include <errno.h>
@@ -19,37 +21,6 @@ static void terminate(int sig) {
   ending = 1;
 }
 
-int background_setting(void) {
-  char path[PATH_MAX];
-  const char *base = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
-  if (!base && !home)
-    return 0;
-  if (snprintf(path, sizeof(path), "%s/%sasdfg/config.toml", base ? base : home,
-               base ? "" : ".config/") >= (int)sizeof(path))
-    return 0;
-  FILE *f = fopen(path, "r");
-  if (!f)
-    return 0;
-  char line[512];
-  bool enabled = false;
-  while (fgets(line, sizeof(line), f)) {
-    char *p = strchr(line, '#');
-    if (p)
-      *p = 0;
-    p = line;
-    while (isspace((unsigned char)*p))
-      ++p;
-    size_t n = strlen(p);
-    while (n && isspace((unsigned char)p[n - 1]))
-      p[--n] = 0;
-    char value[8], extra;
-    if (sscanf(p, "continue_playback_after_close = %7s %c", value, &extra) == 1)
-      enabled = !strcmp(value, "true");
-  }
-  fclose(f);
-  return enabled;
-}
-
 int serve(int ready) {
   struct sigaction action = {.sa_handler = terminate};
   sigaction(SIGTERM, &action, NULL);
@@ -63,6 +34,7 @@ int serve(int ready) {
     return 1;
   State state = {.version = 1, .volume = 80};
   eq_flat(&state.eq);
+  state.background = background_setting();
   Library library = {0};
   if (library_open(&library, &state) < 0)
     return 1;
@@ -78,6 +50,7 @@ int serve(int ready) {
   }
   int leases = 0;
   Audio *audio = NULL;
+  Desktop *desktop = desktop_start();
   State broadcast = {0};
   while (!ending) {
     if (poll(slots, 67, audio && state.playing ? 150 : -1) < 0) {
@@ -103,7 +76,15 @@ int serve(int ready) {
     }
     if (advance) {
       char path[PATH_MAX];
-      if (queue_step(&library, 1, path) == 0) {
+      bool replay = state.repeat == 1 && *state.track && !slots[65].revents;
+      if (replay)
+        strcpy(path, state.track);
+      int step = replay ? 0 : queue_step(&library, state.shuffle ? 2 : 1, path);
+      if (step < 0 && state.repeat == 2) {
+        library.cursor = 0;
+        step = queue_step(&library, 1, path);
+      }
+      if (step == 0) {
         Audio *next = audio_open(path, 0, false, &state);
         if (next) {
           audio_close(audio);
@@ -138,6 +119,24 @@ int serve(int ready) {
       state.error = 0;
       state.message[0] = 0;
       switch (req.cmd) {
+      case BACKGROUND:
+        if (background_write(!!req.number) < 0) {
+          state.error = 1;
+          strcpy(state.message, "Could not save configuration");
+        } else
+          state.background = !!req.number;
+        break;
+      case SHUFFLE:
+        state.shuffle = !!req.number;
+        break;
+      case REPEAT:
+        if (req.number >= 0 && req.number <= 2)
+          state.repeat = req.number;
+        else {
+          state.error = 1;
+          strcpy(state.message, "Invalid loop mode");
+        }
+        break;
       case EQ:
       case EQ_IMPORT:
       case EQ_BYPASS:
@@ -207,9 +206,11 @@ int serve(int ready) {
       case PICK:
       case PREVIOUS:
       case NEXT:
-        if ((req.cmd == PICK ? library_path(&library, req.number, req.path)
-                             : queue_step(&library, req.cmd == NEXT ? 1 : -1,
-                                          req.path)) < 0) {
+        if ((req.cmd == PICK
+                 ? library_path(&library, req.number, req.path)
+                 : queue_step(&library,
+                              req.cmd == NEXT ? (state.shuffle ? 2 : 1) : -1,
+                              req.path)) < 0) {
           state.error = 1;
           strcpy(state.message, "No track at that position");
           break;
@@ -218,6 +219,7 @@ int serve(int ready) {
         [[fallthrough]];
       case PLAY:
       case SEEK:
+      case SEEK_ABS:
       case RESUME:
       case PAUSE:
       case TOGGLE: {
@@ -231,24 +233,36 @@ int serve(int ready) {
             state.scanning = 1;
           break;
         }
-        bool paused = req.cmd == PAUSE ||
-                      (req.cmd == TOGGLE && state.playing) ||
-                      (req.cmd == SEEK && !state.playing);
+        bool paused =
+            req.cmd == PAUSE || (req.cmd == TOGGLE && state.playing) ||
+            ((req.cmd == SEEK || req.cmd == SEEK_ABS) && !state.playing);
         if (req.cmd != PLAY && !state.track[0]) {
           state.error = 1;
           strcpy(state.message, "No track selected");
           break;
         }
-        if (req.cmd == PLAY || req.cmd == SEEK || !audio) {
+        if (req.cmd == PLAY || req.cmd == SEEK || req.cmd == SEEK_ABS ||
+            !audio) {
           int64_t start =
               req.cmd == SEEK
                   ? state.position_us + (int64_t)req.number * 1000000
                   : (req.cmd == PLAY || state.position_us >= state.duration_us
                          ? 0
                          : state.position_us);
+          if (req.cmd == SEEK_ABS) {
+            char *end;
+            errno = 0;
+            start = strtoll(req.path, &end, 10);
+            if (errno || end == req.path || *end ||
+                start > INT64_C(31536000000000)) {
+              state.error = 1;
+              strcpy(state.message, "Invalid position");
+              break;
+            }
+          }
           if (start < 0)
             start = 0;
-          if (req.cmd == SEEK && state.duration_us && start > state.duration_us)
+          if (state.duration_us && start > state.duration_us)
             start = state.duration_us;
           Audio *replacement = audio_open(
               req.cmd == PLAY ? req.path : state.track, start, paused, &state);
@@ -315,6 +329,7 @@ int serve(int ready) {
     update.id = 0;
     if (memcmp(&update, &broadcast, sizeof(update))) {
       broadcast = update;
+      desktop_update(desktop, &state);
       for (size_t i = 1; i < 65; i++)
         if (interactive[i])
           if (send(slots[i].fd, &update, sizeof(update), MSG_NOSIGNAL) !=
@@ -323,6 +338,7 @@ int serve(int ready) {
     }
   }
   audio_close(audio);
+  desktop_stop(desktop);
   library_close(&library, &state);
   fetcher_free(fetcher);
   return 0;

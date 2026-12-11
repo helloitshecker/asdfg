@@ -28,7 +28,11 @@ enum command {
   EQ,
   EQ_IMPORT,
   EQ_BYPASS,
-  EQ_FLAT
+  EQ_FLAT,
+  SHUFFLE,
+  REPEAT,
+  SEEK_ABS,
+  BACKGROUND
 };
 typedef struct {
   uint32_t version, id, cmd;
@@ -48,6 +52,7 @@ typedef struct {
   Equalizer eq;
   float spectrum[32];
   char format[128];
+  int32_t shuffle, repeat, background;
 } State;
 int endpoint(bool server);
 int connect_daemon(bool start);

@@ -43,7 +43,12 @@ int main(int argc, char **argv) {
   }
   Request req = {0};
   bool start = true, json = false;
-  if (argc == 4 && !strcmp(argv[1], "eq") && !strcmp(argv[2], "import")) {
+  if (argc == 3 && !strcmp(argv[1], "background") &&
+      (!strcmp(argv[2], "on") || !strcmp(argv[2], "off"))) {
+    req.cmd = BACKGROUND;
+    req.number = !strcmp(argv[2], "on");
+  } else if (argc == 4 && !strcmp(argv[1], "eq") &&
+             !strcmp(argv[2], "import")) {
     req.cmd = EQ_IMPORT;
     if (!realpath(argv[3], req.path)) {
       perror("Preset");

@@ -319,7 +319,9 @@ int library_path(Library *l, int id, char *path) {
 int queue_step(Library *l, int dir, char *path) {
   sqlite3_stmt *q = query(
       l->db,
-      dir > 0
+      dir == 2
+          ? "SELECT id,path FROM queue WHERE id!=? ORDER BY random() LIMIT 1"
+      : dir > 0
           ? "SELECT id,path FROM queue WHERE id>? ORDER BY id LIMIT 1"
           : "SELECT id,path FROM queue WHERE id<? ORDER BY id DESC LIMIT 1");
   sqlite3_bind_int64(q, 1, l->cursor);
