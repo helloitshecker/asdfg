@@ -159,23 +159,26 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
   ncplane_gradient(p, 0, 0, rows, cols, " ", 0, corners[0], corners[1],
                    corners[2], corners[3]);
   label(p, 1, x, w,
-        help                   ? "REFERENCE"
-        : view == BROWSE       ? "COLLECTION"
-        : view == ALBUMS       ? "ALBUMS"
-        : view == ALBUM_TRACKS ? "TRACKLIST"
-        : view == FAVOURITES   ? "FAVOURITES"
-        : view == RECENT       ? "RECENTLY PLAYED"
-        : view == QUEUE        ? "UP NEXT"
-        : view == FETCH        ? "LYRICS"
-        : view == EQ           ? "FREQUENCY RESPONSE"
-        : view == BACKGROUND   ? "SETTINGS"
-                               : "NOW PLAYING",
+        help                      ? "REFERENCE"
+        : view == BROWSE          ? "COLLECTION"
+        : view == ALBUMS          ? "ALBUMS"
+        : view == ALBUM_TRACKS    ? "TRACKLIST"
+        : view == FAVOURITES      ? "FAVOURITES"
+        : view == RECENT          ? "RECENTLY PLAYED"
+        : view == PLAYLISTS       ? "PLAYLISTS"
+        : view == PLAYLIST_TRACKS ? "PLAYLIST"
+        : view == QUEUE           ? "UP NEXT"
+        : view == FETCH           ? "LYRICS"
+        : view == EQ              ? "FREQUENCY RESPONSE"
+        : view == BACKGROUND      ? "SETTINGS"
+                                  : "NOW PLAYING",
         accent, true);
   if (help) {
     const char *keys[] = {
-        "Space      Play / pause",       "←  →       Seek five seconds",
-        "+  −       Adjust volume",      "?          Shortcuts",
-        "B / U      Collection / queue", "N / P      Next / previous",
+        "Space      Play / pause",   "←  →       Seek five seconds",
+        "+  −       Adjust volume",  "?          Shortcuts",
+        "B / U      Albums / queue", "G          Playlists",
+        "I          Lyrics editor",  "N / P      Next / previous",
         "Q          Close interface"};
     for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++)
       label(p, 4 + (int)i * 2, x, w, keys[i], 0xece4fb, false);
@@ -457,10 +460,6 @@ int interface_run(int fd) {
               break;
             }
             }
-            if (is_page(view)) {
-              selected = offset = 0;
-              page_request(&collection, view, 0, &page);
-            }
             prompt.mode = 0;
             if (cmd.cmd && exchange(controls, cmd, &s) < 0) {
               quit = true;
@@ -469,6 +468,10 @@ int interface_run(int fd) {
             if (s.error)
               snprintf(prompt.notice, sizeof(prompt.notice), "%.*s", 191,
                        s.message);
+            if (is_page(view)) {
+              selected = offset = 0;
+              page_request(&collection, view, 0, &page);
+            }
           } else if (key == NCKEY_BACKSPACE || key == 127) {
             size_t len = strlen(prompt.text);
             if (len) {

@@ -51,6 +51,9 @@ mouse clicks seek, toggle playback and adjust the equalizer.
 | E | Frequency-response equalizer |
 | S | Settings |
 | I | Lyrics editor |
+| G | Playlists |
+| C | Create a playlist (playlists view) |
+| A | Add the current track to the selected playlist / queue a playlist |
 | N / P | Next / previous |
 | F / H | Favourites / recently played |
 | f | Toggle the current track's favourite state |

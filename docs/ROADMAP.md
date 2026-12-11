@@ -102,7 +102,8 @@ stereo channel display, sensitivity control.
 Complete: MPRIS play/pause/stop/next/previous/seek/set-position/volume/shuffle/
 repeat/metadata/position/status; verified over `busctl` in a private session bus;
 background playback; session persistence; favourites; playlists; CLI control;
-command palette for view navigation; queue reordering; mouse seeking.
+command palette for view navigation; playlist browsing and creation;
+queue reordering; mouse seeking.
 Missing: MPRIS album artwork, configurable keybindings, Vim navigation mode,
 playlist management beyond create/add/play, an explicit daemon autostart unit
 (the app starts it on demand).
