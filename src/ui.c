@@ -59,6 +59,7 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
         help             ? "REFERENCE"
         : view == BROWSE ? "COLLECTION"
         : view == QUEUE  ? "UP NEXT"
+        : view == FETCH  ? "LYRICS"
                          : "NOW PLAYING",
         accent, true);
   if (help) {
@@ -69,6 +70,16 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
         "Q          Close interface"};
     for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++)
       label(p, 4 + (int)i * 2, x, w, keys[i], 0xece4fb, false);
+  } else if (view == FETCH) {
+    label(p, rows / 2 - 3, x, w, s->lyric[0], 0xa396a9, false);
+    label(p, rows / 2, x, w, s->lyric[1], s->lit ? 0xb1a0b7 : 0xfff5ff, true);
+    if (s->lit > 0) {
+      char prefix[384];
+      snprintf(prefix, sizeof(prefix), "%.*s", s->lit, s->lyric[1]);
+      label(p, rows / 2, x, w, prefix, accent, true);
+    }
+    label(p, rows / 2 + 3, x, w, s->lyric[2], 0xa396a9, false);
+    label(p, rows - 2, x, w, s->source, accent, false);
   } else if (view) {
     if (!page->count)
       label(p, 4, x, w,
@@ -98,6 +109,9 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
     if (s->track[0])
       label(p, y + 3, v->text_x, cols - v->text_x - 1, s->album, 0xad9daf,
             false);
+    if (rows >= 22)
+      label(p, y + 6, v->text_x, cols - v->text_x - 1, s->lyric[1], accent,
+            true);
     if (rows >= 10) {
       int progress = s->duration_us
                          ? (int)(w * (double)s->position_us / s->duration_us)
@@ -182,6 +196,11 @@ int interface_run(int fd) {
             help = false;
           else
             view = 0;
+          break;
+        case 'l':
+        case 'L':
+          view = FETCH;
+          help = false;
           break;
         case 'b':
         case 'B':

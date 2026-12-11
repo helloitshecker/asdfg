@@ -104,6 +104,8 @@ int main(int argc, char **argv) {
     req.cmd = TOGGLE;
   else if (argc == 2 && !strcmp(argv[1], "stop"))
     req.cmd = STOP;
+  else if (argc == 3 && !strcmp(argv[1], "lyrics") && !strcmp(argv[2], "fetch"))
+    req.cmd = FETCH;
   else if (argc == 2 && !strcmp(argv[1], "next"))
     req.cmd = NEXT;
   else if (argc == 2 && !strcmp(argv[1], "previous"))

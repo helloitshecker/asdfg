@@ -1,5 +1,6 @@
 #include "audio.h"
 #include "library.h"
+#include "lyrics.h"
 #include "player.h"
 #include <ctype.h>
 #include <errno.h>
@@ -53,7 +54,7 @@ int serve(int ready) {
   struct sigaction action = {.sa_handler = terminate};
   sigaction(SIGTERM, &action, NULL);
   sigaction(SIGINT, &action, NULL);
-  struct pollfd slots[66];
+  struct pollfd slots[67];
   bool interactive[65] = {0};
   for (size_t i = 0; i < 65; i++)
     slots[i] = (struct pollfd){.fd = -1, .events = POLLIN};
@@ -65,6 +66,10 @@ int serve(int ready) {
   if (library_open(&library, &state) < 0)
     return 1;
   slots[65] = (struct pollfd){.fd = library.notify, .events = POLLIN};
+  Fetcher *fetcher = fetcher_new();
+  if (!fetcher)
+    return 1;
+  slots[66] = (struct pollfd){.fd = fetcher_fd(fetcher), .events = POLLIN};
   if (ready >= 0) {
     if (write(ready, "1", 1) != 1)
       return 1;
@@ -74,7 +79,7 @@ int serve(int ready) {
   Audio *audio = NULL;
   State broadcast = {0};
   while (!ending) {
-    if (poll(slots, 66, audio && state.playing ? 150 : -1) < 0) {
+    if (poll(slots, 67, audio && state.playing ? 150 : -1) < 0) {
       if (errno == EINTR)
         continue;
       return 1;
@@ -132,6 +137,9 @@ int serve(int ready) {
       state.error = 0;
       state.message[0] = 0;
       switch (req.cmd) {
+      case FETCH:
+        fetcher_request(fetcher, &state);
+        break;
       case QUEUE:
       case BROWSE: {
         State page = state;
@@ -263,6 +271,9 @@ int serve(int ready) {
           ending = 1;
       }
     }
+    if (strcmp(state.track, broadcast.track))
+      fetcher_request(fetcher, &state);
+    fetcher_update(fetcher, &state);
     State update = state;
     update.id = 0;
     if (memcmp(&update, &broadcast, sizeof(update))) {
@@ -276,5 +287,6 @@ int serve(int ready) {
   }
   audio_close(audio);
   library_close(&library, &state);
+  fetcher_free(fetcher);
   return 0;
 }

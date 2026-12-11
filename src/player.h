@@ -22,7 +22,8 @@ enum command {
   PICK,
   ENQUEUE,
   REMOVE,
-  CLEAR
+  CLEAR,
+  FETCH
 };
 typedef struct {
   uint32_t version, id, cmd;
@@ -37,6 +38,8 @@ typedef struct {
   int32_t count, scanning;
   int64_t ids[8];
   char items[8][192];
+  char lyric[3][384], source[48];
+  int32_t lit;
 } State;
 int endpoint(bool server);
 int connect_daemon(bool start);
