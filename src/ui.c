@@ -1,4 +1,5 @@
 #include "player.h"
+#include "visual.h"
 #include <errno.h>
 #include <notcurses/notcurses.h>
 #include <poll.h>
@@ -36,7 +37,7 @@ static void label(struct ncplane *p, int y, int x, int width, const char *s,
     used += cells;
   }
 }
-static void draw(struct notcurses *nc, const State *s, bool help) {
+static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v) {
   struct ncplane *p = notcurses_stdplane(nc);
   int rows = ncplane_dim_y(p), cols = ncplane_dim_x(p);
   int x = cols >= 60 ? 4 : 1, w = cols - 2 * x;
@@ -45,7 +46,13 @@ static void draw(struct notcurses *nc, const State *s, bool help) {
   ncplane_erase(p);
   if (w <= 0)
     return;
-  label(p, 1, x, w, help ? "REFERENCE" : "LISTENING ROOM", 0xc5abfc, true);
+  sleeve_layout(v, nc, s, help);
+  unsigned accent = v->accent ? v->accent : 0xc5abfc;
+  uint64_t corners[4]={0};
+  unsigned tones[]={((accent>>2)&0x3f3f3f),0x191823,0x14121b,0x19151d};
+  for(int i=0;i<4;i++) ncchannels_set_bg_rgb(&corners[i],tones[i]);
+  ncplane_gradient(p,0,0,rows,cols," ",0,corners[0],corners[1],corners[2],corners[3]);
+  label(p, 1, x, w, help ? "REFERENCE" : "NOW PLAYING", accent, true);
   if (help) {
     const char *keys[] = {"Space      Play / pause",
                           "←  →       Seek five seconds",
@@ -56,17 +63,19 @@ static void draw(struct notcurses *nc, const State *s, bool help) {
   } else {
     const char *file = strrchr(s->track, '/');
     int y = rows > 11 ? rows / 2 - 1 : 2;
-    label(p, y, x, w,
-          s->track[0] ? (s->title[0] ? s->title
-                         : file      ? file + 1
-                                     : s->track)
-                      : "Nothing playing",
-          0xfcf5ff, true);
-    label(p, y + 2, x, w,
+    if (!v->type)
+      label(p, y, v->text_x, cols - v->text_x - 1,
+            s->track[0] ? (s->title[0] ? s->title
+                           : file      ? file + 1
+                                       : s->track)
+                        : "Nothing playing",
+            0xfcf5ff, true);
+    label(p, y + 2, v->text_x, cols - v->text_x - 1,
           s->track[0] ? s->artist : "Choose a track with the play command.",
           0xc4bcca, false);
     if (s->track[0])
-      label(p, y + 3, x, w, s->album, 0xad9daf, false);
+      label(p, y + 3, v->text_x, cols - v->text_x - 1, s->album, 0xad9daf,
+            false);
     if (rows >= 10) {
       int progress = s->duration_us
                          ? (int)(w * (double)s->position_us / s->duration_us)
@@ -100,12 +109,13 @@ int interface_run(int fd) {
     return 1;
   }
   bool help = false, quit = false, dirty = true;
+  Sleeve sleeve = {0};
   int result = 0;
   struct pollfd fds[] = {{fd, POLLIN, 0},
                          {notcurses_inputready_fd(nc), POLLIN, 0}};
   while (!quit) {
     if (dirty) {
-      draw(nc, &s, help);
+      draw(nc, &s, help, &sleeve);
       dirty = false;
     }
     if (poll(fds, 2, -1) < 0) {
@@ -175,6 +185,7 @@ int interface_run(int fd) {
       }
     }
   }
+  sleeve_destroy(&sleeve);
   notcurses_stop(nc);
   close(controls);
   return result;
