@@ -106,8 +106,47 @@ static struct ncvisual *load_image(const char *track, unsigned *accent) {
   avformat_close_input(&fmt);
   return img;
 }
+int image_refresh(struct notcurses *nc, struct ncplane *plane,
+                  struct ncvisual *image) {
+  if (!plane || !image)
+    return -1;
+  struct ncvisual_options opts = {
+      .n = plane,
+      .blitter = notcurses_canpixel(nc) ? NCBLIT_PIXEL : NCBLIT_2x1,
+      .scaling = NCSCALE_SCALE};
+  return ncvisual_blit(nc, image, &opts) ? 0 : -1;
+}
+
+void image_fit(struct notcurses *nc, struct ncvisual *image, int rows, int cols,
+               int *fit_rows, int *fit_cols) {
+  *fit_rows = rows;
+  *fit_cols = cols;
+  ncvgeom geo;
+  if (!image || ncvisual_geom(nc, image, NULL, &geo) < 0 || !geo.cdimx ||
+      !geo.cdimy || !geo.pixx || !geo.pixy)
+    return;
+  double cell = (double)geo.cdimx / geo.cdimy;
+  double aspect = (double)geo.pixx / geo.pixy;
+  int fitted_rows = rows;
+  int fitted_cols = (int)lround(rows * aspect / cell);
+  if (fitted_cols > cols) {
+    fitted_cols = cols;
+    fitted_rows = (int)lround(cols * cell / aspect);
+  }
+  if (fitted_rows >= 1 && fitted_cols >= 1) {
+    *fit_rows = fitted_rows;
+    *fit_cols = fitted_cols;
+  }
+}
+
 struct ncplane *image_place(struct notcurses *nc, struct ncvisual *image, int y,
                             int x, int rows, int cols) {
+  int fit_rows, fit_cols;
+  image_fit(nc, image, rows, cols, &fit_rows, &fit_cols);
+  y += (rows - fit_rows) / 2;
+  x += (cols - fit_cols) / 2;
+  rows = fit_rows;
+  cols = fit_cols;
   struct ncplane_options box = {.y = y, .x = x, .rows = rows, .cols = cols};
   struct ncplane *p = ncplane_create(notcurses_stdplane(nc), &box);
   if (!p)
@@ -122,8 +161,9 @@ struct ncplane *image_place(struct notcurses *nc, struct ncvisual *image, int y,
   }
   return p;
 }
-static struct ncplane *headline(struct notcurses *nc, const char *text, int y,
-                                int x, int rows, int cols) {
+struct ncplane *headline_plane(struct notcurses *nc, const char *text, int y,
+                               int x, int rows, int cols,
+                               struct ncvisual **image_out) {
   ncvgeom geo;
   if (!notcurses_canpixel(nc) || ncvisual_geom(nc, NULL, NULL, &geo) < 0 ||
       !geo.cdimx || !geo.cdimy)
@@ -156,7 +196,10 @@ static struct ncplane *headline(struct notcurses *nc, const char *text, int y,
     struct ncvisual *img = ncvisual_from_rgba(pixels, h, w * 4, w);
     if (img) {
       p = image_place(nc, img, y, x, rows, cols);
-      ncvisual_destroy(img);
+      if (p && image_out)
+        *image_out = img;
+      else
+        ncvisual_destroy(img);
     }
   }
   pango_font_description_free(font);
@@ -165,11 +208,31 @@ static struct ncplane *headline(struct notcurses *nc, const char *text, int y,
   cairo_surface_destroy(surface);
   return p;
 }
+void sleeve_mat(struct ncplane *p, const Sleeve *v) {
+  if (!v->mat_h || !v->mat_w)
+    return;
+  ncplane_set_bg_rgb(p, 0x0b0810);
+  ncplane_set_fg_rgb(p, 0x0b0810);
+  char spaces[257];
+  memset(spaces, ' ', sizeof(spaces) - 1);
+  spaces[sizeof(spaces) - 1] = 0;
+  for (int i = 0; i < v->mat_h; i++)
+    for (int done = 0; done < v->mat_w;) {
+      int take = v->mat_w - done > 256 ? 256 : v->mat_w - done;
+      ncplane_putnstr_yx(p, v->mat_y + i, v->mat_x + done, (size_t)take,
+                         spaces);
+      done += take;
+    }
+}
 void sleeve_destroy(Sleeve *v) {
   if (v->art)
     ncplane_destroy(v->art);
   if (v->type)
     ncplane_destroy(v->type);
+  if (v->sub)
+    ncplane_destroy(v->sub);
+  ncvisual_destroy(v->type_image);
+  ncvisual_destroy(v->sub_image);
   *v = (Sleeve){0};
 }
 void sleeve_layout(Sleeve *v, struct notcurses *nc, const State *s, bool hidden,
@@ -180,8 +243,12 @@ void sleeve_layout(Sleeve *v, struct notcurses *nc, const State *s, bool hidden,
   unsigned color = 0;
   struct ncvisual *image = *path ? image_get(images, 0, path, &color) : NULL;
   if (image == v->image && !strcmp(path, v->path) && (int)rows == v->rows &&
-      (int)cols == v->cols)
+      (int)cols == v->cols) {
+    image_refresh(nc, v->art, v->image);
+    image_refresh(nc, v->type, v->type_image);
+    image_refresh(nc, v->sub, v->sub_image);
     return;
+  }
   if (strcmp(path, v->path)) {
     sleeve_destroy(v);
     snprintf(v->path, sizeof(v->path), "%s", path);
@@ -190,26 +257,52 @@ void sleeve_layout(Sleeve *v, struct notcurses *nc, const State *s, bool hidden,
       ncplane_destroy(v->art);
     if (v->type)
       ncplane_destroy(v->type);
-    v->art = v->type = NULL;
+    if (v->sub)
+      ncplane_destroy(v->sub);
+    ncvisual_destroy(v->type_image);
+    ncvisual_destroy(v->sub_image);
+    v->art = v->type = v->sub = NULL;
   }
   v->rows = rows;
   v->image = image;
   v->accent = color;
   v->cols = cols;
-  v->text_x = cols >= 60 ? 4 : 1;
-  if (!*path || rows < 17 || cols < 45)
+  int cap = cols > 150 ? 150 : cols;
+  int left = (cols - cap) / 2;
+  v->text_x = left + (cap >= 60 ? 3 : 1);
+  v->text_y = rows > 20 ? rows / 2 - 1 : 3;
+  if (!*path || rows < 22 || cap < 70)
     return;
-  if (v->image && cols >= 70) {
-    v->art = image_place(nc, v->image, 4, 3, rows - 10, cols / 2 - 4);
-    if (v->art)
-      v->text_x = cols / 2 + 2;
+  if (v->image) {
+    int art_w = cap / 2 - 4, art_h = rows > 20 ? rows - 15 : rows - 12;
+    if (art_w > 60)
+      art_w = 60;
+    int fit_h, fit_w;
+    image_fit(nc, v->image, art_h, art_w, &fit_h, &fit_w);
+    int art_y = 4 + (art_h - fit_h) / 2, art_x = left + 1 + (art_w - fit_w) / 2;
+    v->mat_y = art_y - 1;
+    v->mat_x = art_x - 2;
+    v->mat_h = fit_h + 2;
+    v->mat_w = fit_w + 4;
+    sleeve_mat(notcurses_stdplane(nc), v);
+    v->art = image_place(nc, v->image, art_y, art_x, fit_h, fit_w);
+    if (v->art) {
+      v->text_x = left + art_w + 6;
+      v->text_y = art_y + fit_h / 2 - 2;
+      if (v->text_y < 5)
+        v->text_y = 5;
+    }
   }
   const char *file = strrchr(path, '/');
-  v->type = headline(nc,
-                     s->title[0] ? s->title
-                     : file      ? file + 1
-                                 : path,
-                     rows / 2 - 5, v->text_x, 5, cols - v->text_x - 2);
+  int text_w = left + cap - v->text_x - 2;
+  v->type = headline_plane(nc,
+                           s->title[0] ? s->title
+                           : file      ? file + 1
+                                       : path,
+                           v->text_y, v->text_x, 5, text_w, &v->type_image);
+  if (s->artist[0] && text_w > 10)
+    v->sub = headline_plane(nc, s->artist, v->text_y + 5, v->text_x, 2, text_w,
+                            &v->sub_image);
 }
 
 // UI changes slot assignments. The single loader publishes immutable visuals;

@@ -1,19 +1,71 @@
+#include "commands.h"
 #include "editor.h"
+#include "motion.h"
 #include "player.h"
 #include "theme.h"
 #include "visual.h"
+#include <ctype.h>
 #include <errno.h>
 #include <math.h>
 #include <notcurses/notcurses.h>
 #include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 #include <wchar.h>
 #include <wctype.h>
 
-// Decode by scalar so a truncated tag cannot split UTF-8 or insert controls.
+#define FRAME_MS 16
+#define MAX_TILES 4
+#define MAX_PALETTE 8
+
+typedef struct {
+  int64_t id;
+  char path[PATH_MAX];
+  char artist[256];
+  struct ncvisual *image;
+  struct ncplane *plane;
+} Tile;
+
+typedef struct {
+  Tile tiles[MAX_TILES];
+  int rows, cols, control, last_view;
+  Images *images;
+  Transition theme;
+  Motion selection, view_mix, lyric_fade;
+  float spectrum[32];
+  struct ncplane *title;
+  struct ncvisual *title_image;
+  char title_text[48];
+  int title_rows, title_cols;
+  char album[32], search[256], playlist[32], playlist_name[129];
+  char last_lyric[384];
+} Collection;
+
+typedef struct {
+  int mode;
+  char text[PATH_MAX], notice[192];
+  struct ncplane *plane;
+} Prompt;
+
+typedef struct {
+  bool open;
+  char text[256], notice[160];
+  int selected, count;
+  const Command *matches[MAX_PALETTE];
+  Motion slide;
+  struct ncplane *plane;
+} Palette;
+
+enum { FILE_PROMPT = 1, SEARCH_PROMPT, PLAYLIST_PROMPT };
+
+/* ---------- text and colour helpers ---------- */
+
 static void label(struct ncplane *p, int y, int x, int width, const char *s,
                   unsigned color, bool bold) {
   if (width <= 0 || y < 0 || y >= (int)ncplane_dim_y(p))
@@ -46,41 +98,263 @@ static void label(struct ncplane *p, int y, int x, int width, const char *s,
     used += cells;
   }
 }
-typedef struct {
-  int64_t id;
-  char path[PATH_MAX];
-  struct ncvisual *image;
-  struct ncplane *plane;
-} Tile;
-typedef struct {
-  Tile tiles[4];
-  int rows, cols, control;
-  Images *images;
-  Transition theme;
-  char album[32], search[256], playlist[32], playlist_name[129];
-} Collection;
+
+static int cells(const char *s) {
+  mbstate_t mb = {0};
+  int total = 0;
+  while (*s) {
+    wchar_t ch;
+    size_t n = mbrtowc(&ch, s, MB_CUR_MAX, &mb);
+    if (n == (size_t)-1 || n == (size_t)-2) {
+      mb = (mbstate_t){0};
+      n = 1;
+      ch = 0xfffd;
+    }
+    s += n;
+    int width = wcwidth(ch);
+    if (width > 0)
+      total += width;
+  }
+  return total;
+}
+
+static void fill(struct ncplane *p, int y, int x, int rows, int cols,
+                 unsigned bg) {
+  if (rows < 1 || cols < 1 || y < 0 || x < 0)
+    return;
+  int height = (int)ncplane_dim_y(p), width = (int)ncplane_dim_x(p);
+  if (y >= height || x >= width)
+    return;
+  if (y + rows > height)
+    rows = height - y;
+  if (x + cols > width)
+    cols = width - x;
+  ncplane_set_bg_rgb(p, bg);
+  ncplane_set_fg_rgb(p, bg);
+  ncplane_set_styles(p, NCSTYLE_NONE);
+  char spaces[257];
+  memset(spaces, ' ', sizeof(spaces) - 1);
+  spaces[sizeof(spaces) - 1] = 0;
+  for (int i = 0; i < rows; i++)
+    for (int done = 0; done < cols;) {
+      int take = cols - done;
+      if (take > 256)
+        take = 256;
+      ncplane_putnstr_yx(p, y + i, x + done, (size_t)take, spaces);
+      done += take;
+    }
+}
+
+/* Cider-style eyebrows use wide uppercase tracking. */
+static void eyebrow(struct ncplane *p, int y, int x, int width, const char *s,
+                    unsigned color) {
+  char spaced[160];
+  size_t out = 0;
+  for (const unsigned char *c = (const unsigned char *)s;
+       *c && out + 2 < sizeof(spaced); c++) {
+    if (*c == ' ') {
+      if (out && spaced[out - 1] != ' ')
+        spaced[out++] = ' ';
+      spaced[out++] = ' ';
+    } else {
+      if (out && spaced[out - 1] != ' ')
+        spaced[out++] = ' ';
+      spaced[out++] = (char)toupper(*c);
+    }
+  }
+  spaced[out] = 0;
+  label(p, y, x, 2, "●", color, true);
+  label(p, y, x + 2, width - 2, spaced, color, false);
+}
+
+static void label_right(struct ncplane *p, int y, int right, int width,
+                        const char *s, unsigned color, bool bold) {
+  int used = cells(s);
+  int x = right - used;
+  if (x < 0)
+    x = 0;
+  label(p, y, x, width, s, color, bold);
+}
+
+static void format_time(char *out, size_t size, int64_t us) {
+  if (us < 0)
+    us = 0;
+  int sec = (int)(us / 1000000);
+  snprintf(out, size, "%d:%02d", sec / 60, sec % 60);
+}
+
+static void metrics(int cols, int *x, int *w) {
+  int left = cols >= 90 ? 7 : 3;
+  int width = cols - 2 * left;
+  if (width > 140) {
+    left += (width - 140) / 2;
+    width = 140;
+  }
+  *x = left;
+  *w = width;
+}
+
+static bool cards_invalid(int width, int height) {
+  return width < 6 || height < 5;
+}
+
+static int rows_spacing(int height, int count) {
+  if (count < 1)
+    return 1;
+  int spacing = height / count;
+  if (spacing < 1)
+    spacing = 1;
+  if (spacing > 2)
+    spacing = 2;
+  return spacing;
+}
+
+static int64_t audible_position(const State *s, int64_t state_ms, int64_t now) {
+  if (!s->playing || s->duration_us <= 0)
+    return s->position_us;
+  int64_t position = s->position_us + (now - state_ms) * 1000;
+  if (position > s->duration_us)
+    position = s->duration_us;
+  return position;
+}
+
+static bool on_off(const char *arg, int *value) {
+  if (!strcasecmp(arg, "on") || !strcasecmp(arg, "true") ||
+      !strcasecmp(arg, "yes")) {
+    *value = 1;
+    return true;
+  }
+  if (!strcasecmp(arg, "off") || !strcasecmp(arg, "false") ||
+      !strcasecmp(arg, "no")) {
+    *value = 0;
+    return true;
+  }
+  return false;
+}
+
+/* ---------- animations and view titles ---------- */
+
+static bool animations_active(Collection *c, Palette *p, const State *s) {
+  return s->playing || c->theme.moving || motion_active(&c->selection) ||
+         motion_active(&c->view_mix) || motion_active(&c->lyric_fade) ||
+         motion_active(&p->slide);
+}
+
+static const char *view_name(int view) {
+  switch (view) {
+  case BROWSE:
+    return "Tracks";
+  case ALBUMS:
+    return "Albums";
+  case ALBUM_TRACKS:
+    return "Album";
+  case FAVOURITES:
+    return "Favourites";
+  case RECENT:
+    return "Recently Played";
+  case PLAYLISTS:
+    return "Playlists";
+  case PLAYLIST_TRACKS:
+    return "Playlist";
+  case QUEUE:
+    return "Up Next";
+  case FETCH:
+    return "Lyrics";
+  case EQ:
+    return "Equalizer";
+  case BACKGROUND:
+    return "Settings";
+  default:
+    return "Now Playing";
+  }
+}
+
+static void title_destroy(Collection *c) {
+  if (c->title)
+    ncplane_destroy(c->title);
+  ncvisual_destroy(c->title_image);
+  c->title = NULL;
+  c->title_text[0] = 0;
+}
+
+static void title_layout(Collection *c, struct notcurses *nc, int view,
+                         int rows, int cols, int x, int width) {
+  if (view == 0 || rows < 22 || !notcurses_canpixel(nc)) {
+    title_destroy(c);
+    return;
+  }
+  const char *text = view_name(view);
+  if (!c->title || strcmp(c->title_text, text) || c->title_rows != rows ||
+      c->title_cols != cols) {
+    title_destroy(c);
+    c->title = headline_plane(nc, text, 2, x, 4, width, &c->title_image);
+    snprintf(c->title_text, sizeof(c->title_text), "%s", text);
+    c->title_rows = rows;
+    c->title_cols = cols;
+  }
+}
+
+/* ---------- artwork and gallery ---------- */
+
 static void gallery_clear(Collection *c) {
-  for (int i = 0; i < 4; i++)
+  for (int i = 0; i < MAX_TILES; i++)
     if (c->tiles[i].plane) {
       ncplane_destroy(c->tiles[i].plane);
       c->tiles[i].plane = NULL;
     }
 }
+
 static void gallery(struct notcurses *nc, Collection *c, const State *page,
-                    int selected, int rows, int cols) {
-  int columns = cols >= 64 ? 2 : 1, lines = (4 + columns - 1) / columns;
-  int w = (cols - 4) / columns, h = (rows - 4) / lines;
-  int image_h = h > 4 ? h - 3 : h;
-  if (rows != c->rows || cols != c->cols) {
+                    int top, int bottom) {
+  int cols = (int)ncplane_dim_x(notcurses_stdplane(nc));
+  int gx, gw;
+  metrics(cols, &gx, &gw);
+  int columns = gw >= 110 ? 4 : gw >= 56 ? 2 : 1;
+  int lines = (MAX_TILES + columns - 1) / columns;
+  int gapx = 3, gapy = 2;
+  int card_w = (gw - gapx * (columns - 1)) / columns;
+  int area_h = bottom - top;
+  double cell = 0.45;
+  ncvgeom geo;
+  if (ncvisual_geom(nc, NULL, NULL, &geo) == 0 && geo.cdimx && geo.cdimy)
+    cell = (double)geo.cdimx / geo.cdimy;
+  int image_w = card_w - 2;
+  int image_h = (int)lround(image_w * cell);
+  int card_h = image_h + 4;
+  int max_card_h = (area_h - gapy * (lines - 1)) / lines;
+  if (card_h > max_card_h) {
+    card_h = max_card_h;
+    image_h = card_h - 4;
+  }
+  if (cards_invalid(card_w, card_h)) {
+    struct ncplane *p = notcurses_stdplane(nc);
+    int64_t now = motion_now();
+    double glide = motion_value(&c->selection, now);
+    if (!page->count)
+      label(p, top, 3, cols - 6, "Your collection is waiting.", 0xf3ebfa, true);
+    for (int i = 0; i < page->count && i < 8; i++) {
+      int y = top + i;
+      double near = 1.0 - fabs(glide - i);
+      if (near < 0)
+        near = 0;
+      label(p, y, 3, cols - 6, page->items[i],
+            perceptual_mix(0xb5a7c1, 0xfff8ff, near), near > .5);
+    }
+    return;
+  }
+  if (c->rows != (int)ncplane_dim_y(notcurses_stdplane(nc)) ||
+      c->cols != cols) {
     gallery_clear(c);
-    c->rows = rows;
+    c->rows = (int)ncplane_dim_y(notcurses_stdplane(nc));
     c->cols = cols;
   }
-  for (int i = 0; i < 4; i++) {
+  int y0 = top;
+  int64_t now = motion_now();
+  double glide = motion_value(&c->selection, now);
+  for (int i = 0; i < MAX_TILES; i++) {
     Tile *t = &c->tiles[i];
     int64_t id = i < page->count ? page->ids[i] : 0;
-    bool changed = t->id != id;
-    if (changed) {
+    if (t->id != id) {
       if (t->plane)
         ncplane_destroy(t->plane);
       *t = (Tile){.id = id};
@@ -88,12 +362,15 @@ static void gallery(struct notcurses *nc, Collection *c, const State *page,
       if (id &&
           exchange(c->control, (Request){.cmd = DETAIL, .number = (int)id},
                    &detail) == 0 &&
-          !detail.error)
-        strcpy(t->path, detail.track);
+          !detail.error) {
+        snprintf(t->path, sizeof(t->path), "%s", detail.track);
+        snprintf(t->artist, sizeof(t->artist), "%s", detail.artist);
+      }
     }
     if (!id)
       continue;
-    int x = 2 + i % columns * w, y = 3 + i / columns * h;
+    int x = gx + (i % columns) * (card_w + gapx);
+    int y = y0 + (i / columns) * (card_h + gapy);
     unsigned accent = 0;
     struct ncvisual *img = image_get(c->images, i + 1, t->path, &accent);
     if (img != t->image && t->plane) {
@@ -101,26 +378,43 @@ static void gallery(struct notcurses *nc, Collection *c, const State *page,
       t->plane = NULL;
     }
     t->image = img;
-    if (!t->plane && img && w >= 4 && image_h >= 2)
-      t->plane = image_place(nc, img, y, x, image_h, w - 2);
+    if (!t->plane && img && card_w >= 4 && image_h >= 2)
+      t->plane = image_place(nc, img, y + 1, x + 1, image_h, card_w - 2);
+    double near = 1.0 - fabs(glide - i);
+    if (near < 0)
+      near = 0;
+    if (near > 1)
+      near = 1;
+    unsigned base = 0x191622;
+    unsigned card =
+        perceptual_mix(base, accent ? accent : 0x8e6cab, .035 + .10 * near);
     struct ncplane *p = notcurses_stdplane(nc);
+    fill(p, y, x, card_h, card_w, card);
+    if (near > .02)
+      fill(p, y - 1, x, 1, (int)round((card_w - 2) * near) + 2,
+           perceptual_mix(base, accent ? accent : 0x8e6cab, .55));
     if (!img && image_h >= 3)
-      label(p, y + image_h / 2, x + 2, w - 4, "♪", 0xa389b1, true);
-    label(p, y + image_h + 1, x, w - 1, page->items[i],
-          selected == i ? 0xffe5ff : 0xc4b4cb, selected == i);
-    if (selected == i)
-      label(p, y + image_h + 2, x, w - 1, "━━━━", accent ? accent : 0xbd9bdd,
-            true);
+      label(p, y + image_h / 2 + 1, x + 2, card_w - 4, "♪", 0x8d7aa0, true);
+    label(p, y + card_h - 2, x + 1, card_w - 2, page->items[i],
+          perceptual_mix(0xb6a8c2, 0xfff8ff, near), near > .5);
+    label(p, y + card_h - 1, x + 1, card_w - 2, t->artist, 0x8f819c, false);
   }
-  if (!page->count)
-    label(notcurses_stdplane(nc), 4, 2, cols - 4,
-          "No albums yet. Press O to open a music folder.", 0xc4bcca, false);
+  if (!page->count) {
+    struct ncplane *p = notcurses_stdplane(nc);
+    int middle = (top + bottom) / 2;
+    label(p, middle - 1, 2, cols - 4, "Your collection is waiting.", 0xf3ebfa,
+          true);
+    label(p, middle + 1, 2, cols - 4,
+          "Press O to choose a folder, or : and run scan.", 0xa79ab2, false);
+  }
 }
+
 static bool is_page(int view) {
   return view == QUEUE || view == BROWSE || view == ALBUMS ||
          view == ALBUM_TRACKS || view == FAVOURITES || view == RECENT ||
          view == PLAYLISTS || view == PLAYLIST_TRACKS;
 }
+
 static int page_request(Collection *c, int view, int offset, State *page) {
   Request r = {.cmd = view, .number = offset};
   if (view == ALBUM_TRACKS)
@@ -131,221 +425,787 @@ static int page_request(Collection *c, int view, int offset, State *page) {
     strcpy(r.path, c->search);
   return exchange(c->control, r, page);
 }
-static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
-                 const State *page, int selected, int view,
-                 Collection *collection) {
+
+/* ---------- playback bar ---------- */
+
+static int bar_top(int rows) { return rows - 4; }
+
+static void playbar(struct notcurses *nc, const State *s, int64_t state_ms,
+                    int64_t now, unsigned accent) {
   struct ncplane *p = notcurses_stdplane(nc);
-  int rows = ncplane_dim_y(p), cols = ncplane_dim_x(p);
-  int x = cols >= 60 ? 4 : 1, w = cols - 2 * x;
-  ncplane_set_bg_rgb(p, 0x161620);
-  ncplane_set_base(p, " ", 0, ncplane_channels(p));
-  ncplane_erase(p);
-  if (w <= 0)
+  int rows = (int)ncplane_dim_y(p), cols = (int)ncplane_dim_x(p);
+  if (rows < 13)
     return;
-  sleeve_layout(v, nc, s, help || view, collection->images);
-  if (help || view != ALBUMS)
-    gallery_clear(collection);
-  unsigned target = v->accent ? v->accent : 0xc5abfc;
-  if (view && collection->theme.to)
-    target = collection->theme.to;
-  unsigned accent =
-      theme_tick(&collection->theme, target, monotonic_ms(), s->reduced_motion);
-  uint64_t corners[4] = {0};
-  unsigned tones[] = {perceptual_mix(0x211a27, accent, .24),
-                      perceptual_mix(0x191823, accent, .025), 0x14121b,
-                      0x19151d};
-  for (int i = 0; i < 4; i++)
-    ncchannels_set_bg_rgb(&corners[i], tones[i]);
-  ncplane_gradient(p, 0, 0, rows, cols, " ", 0, corners[0], corners[1],
-                   corners[2], corners[3]);
-  label(p, 1, x, w,
-        help                      ? "REFERENCE"
-        : view == BROWSE          ? "COLLECTION"
-        : view == ALBUMS          ? "ALBUMS"
-        : view == ALBUM_TRACKS    ? "TRACKLIST"
-        : view == FAVOURITES      ? "FAVOURITES"
-        : view == RECENT          ? "RECENTLY PLAYED"
-        : view == PLAYLISTS       ? "PLAYLISTS"
-        : view == PLAYLIST_TRACKS ? "PLAYLIST"
-        : view == QUEUE           ? "UP NEXT"
-        : view == FETCH           ? "LYRICS"
-        : view == EQ              ? "FREQUENCY RESPONSE"
-        : view == BACKGROUND      ? "SETTINGS"
-                                  : "NOW PLAYING",
-        accent, true);
-  if (help) {
-    const char *keys[] = {
-        "Space      Play / pause",   "←  →       Seek five seconds",
-        "+  −       Adjust volume",  "?          Shortcuts",
-        "B / U      Albums / queue", "G          Playlists",
-        "I          Lyrics editor",  "N / P      Next / previous",
-        "Q          Close interface"};
-    for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++)
-      label(p, 4 + (int)i * 2, x, w, keys[i], 0xece4fb, false);
-  } else if (view == ALBUMS) {
-    gallery(nc, collection, page, selected, rows, cols);
-  } else if (view == BACKGROUND) {
-    const char *names[] = {"Continue playback after closing the interface",
-                           "Shuffle",
-                           "Repeat",
-                           "Audio output",
-                           "Track ReplayGain",
-                           "Resampling filter",
-                           "Reduced motion",
-                           "Spectrum",
-                           "Lyric timing offset"};
-    char offset[48];
-    snprintf(offset, sizeof(offset), "%+d ms   ·   ← / →", s->offset_ms);
-    const char *values[] = {s->background ? "On" : "Off",
-                            s->shuffle ? "On" : "Off",
-                            s->repeat == 1   ? "Track"
-                            : s->repeat == 2 ? "Queue"
-                                             : "Off",
-                            s->format[0] ? s->format
-                                         : "PipeWire · 48000 Hz · float stereo",
-                            s->replaygain ? "On" : "Off",
-                            s->resampler ? "64 taps" : "32 taps",
-                            s->reduced_motion ? "On" : "Off",
-                            s->visualize ? "On" : "Off",
-                            offset};
-    int first = selected - (rows - 4) / 3 + 1;
-    if (first < 0)
-      first = 0;
-    for (int i = first; i < 9; i++) {
-      int y = 4 + (i - first) * 3;
-      label(p, y, x, w, names[i], i == selected ? accent : 0xc9bbce,
-            i == selected);
-      label(p, y + 1, x + 2, w - 2, values[i], 0xf6ecfa, false);
-    }
-  } else if (view == EQ) {
-    Bank bank = eq_design(&s->eq);
-    int mid = rows / 2, h = rows > 12 ? (rows - 9) / 2 : 1;
-    for (int i = 0; i < w; i++) {
-      double hz = 20 * pow(1000., i / (double)(w > 1 ? w - 1 : 1)),
-             db = eq_response(&bank, hz);
-      int y = mid - (int)round(fmin(1, fmax(-1, db / 18)) * h);
-      label(p, mid, x + i, 1, "·", 0x615768, false);
-      label(p, y, x + i, 1, "━", accent, true);
-    }
-    if (selected >= 0 && selected < s->eq.count) {
-      Band b = s->eq.band[selected];
-      char desc[140];
-      snprintf(desc, sizeof(desc), "%s    %.0f Hz     %+.1f dB     Q %.2f",
-               s->eq.bypass ? "Bypassed" : "Filter", b.hz, b.gain, b.q);
-      label(p, rows - 3, x, w, desc, 0xf8ecff, true);
-    }
-  } else if (view == FETCH) {
-    label(p, rows / 2 - 3, x, w, s->lyric[0], 0xa396a9, false);
-    label(p, rows / 2, x, w, s->lyric[1], s->lit ? 0xb1a0b7 : 0xfff5ff, true);
+  int x, w;
+  metrics(cols, &x, &w);
+  int bar = bar_top(rows);
+  int64_t position = audible_position(s, state_ms, now);
+  double played = s->duration_us > 0
+                      ? fmin(1, fmax(0, position / (double)s->duration_us))
+                      : 0;
+  unsigned surface = 0x14111a;
+  fill(p, bar, 0, 4, cols, surface);
+  fill(p, bar - 1, x, 1, w, 0x241d2d);
+  int head = x + (int)round(played * (w - 1));
+  for (int i = 0; i < w; i++) {
+    if (i == head - x)
+      continue;
+    label(p, bar, x + i, 1, "━",
+          i < head - x ? perceptual_mix(accent, 0xffffff, .12) : 0x3a3047,
+          false);
+  }
+  if (w > 0)
+    label(p, bar, head, 1, "●", accent, true);
+
+  char left[64], right[64];
+  format_time(left, sizeof(left), position);
+  format_time(right, sizeof(right), s->duration_us);
+  label(p, bar + 1, x, 10, left, 0x9d91aa, false);
+  label_right(p, bar + 1, x + w, 10, right, 0x9d91aa, false);
+
+  const char *title = s->title[0] ? s->title : "Nothing playing";
+  char meta[600];
+  if (s->artist[0])
+    snprintf(meta, sizeof(meta), "%s  ·  %s", title, s->artist);
+  else
+    snprintf(meta, sizeof(meta), "%s", title);
+  int side = w >= 96 ? w / 3 : 0;
+  if (side > 8)
+    label(p, bar + 2, x, side, meta, s->track[0] ? 0xf6effb : 0x8d8199, true);
+
+  int center = cols / 2;
+  unsigned control = perceptual_mix(accent, 0xffffff, .1);
+  label(p, bar + 2, center - 10, 2, "⏮", 0xe9dff3, false);
+  label(p, bar + 2, center, 2, s->playing ? "⏸" : "▶", control, true);
+  label(p, bar + 2, center + 10, 2, "⏭", 0xe9dff3, false);
+  if (side > 0) {
+    label(p, bar + 2, center - 16, 2, s->shuffle ? "⇄" : " ", accent, false);
+    label(p, bar + 2, center + 16, 2,
+          s->repeat == 1   ? "↺"
+          : s->repeat == 2 ? "∞"
+                           : " ",
+          accent, false);
+  }
+  if (cols >= 64) {
+    int volume = s->volume;
+    char vbuf[32];
+    snprintf(vbuf, sizeof(vbuf), "%d%%", volume);
+    int vx = x + w - 18;
+    fill(p, bar + 2, vx, 1, 8, surface);
+    for (int i = 0; i < 5; i++)
+      label(p, bar + 2, vx + i, 1, i * 20 < volume ? "█" : "░",
+            i * 20 < volume ? accent : 0x4a4053, false);
+    label(p, bar + 2, vx + 7, 10, vbuf, 0xa99bb5, false);
+    label(p, bar + 2, x + w - 2, 2, s->favourite ? "♥" : "♡",
+          s->favourite ? accent : 0x6f637d, false);
+  }
+}
+
+/* ---------- page content ---------- */
+
+static void draw_list(struct notcurses *nc, Collection *c, const State *page,
+                      int top, int bottom, unsigned accent) {
+  struct ncplane *p = notcurses_stdplane(nc);
+  int cols = (int)ncplane_dim_x(p);
+  int x, w;
+  metrics(cols, &x, &w);
+  if (!page->count) {
+    int middle = (top + bottom) / 2;
+    label(p, middle - 1, 3, cols - 6, "Nothing here yet.", 0xf3ebfa, true);
+    label(p, middle + 1, 3, cols - 6,
+          "Press : to run a command, or O to open a folder.", 0xa79ab2, false);
+    return;
+  }
+  int row_h = rows_spacing(bottom - top, page->count);
+  int64_t now = motion_now();
+  double glide = motion_value(&c->selection, now);
+  for (int i = 0; i < page->count; i++) {
+    int y = top + i * row_h;
+    double near = 1.0 - fabs(glide - i);
+    if (near < 0)
+      near = 0;
+    if (near > 1)
+      near = 1;
+    if (near > .02 && row_h == 1)
+      fill(p, y, x - 2, 1, w + 2, perceptual_mix(0x17131f, accent, .10 * near));
+    if (near > .02 && row_h > 1)
+      fill(p, y - 1, x - 2, row_h, w + 2,
+           perceptual_mix(0x17131f, accent, .08 * near));
+    if (near > .02)
+      label(p, y, x - 2, 2, "▌", perceptual_mix(0x4b3d5f, accent, near), true);
+    label(p, y, x, w, page->items[i], perceptual_mix(0xb5a7c1, 0xfff8ff, near),
+          near > .5);
+  }
+}
+
+static void settings_view(struct notcurses *nc, Collection *c, const State *s,
+                          int top, int bottom, unsigned accent) {
+  struct ncplane *p = notcurses_stdplane(nc);
+  int cols = (int)ncplane_dim_x(p);
+  int x, w;
+  metrics(cols, &x, &w);
+  const char *names[] = {
+      "Continue after closing", "Shuffle",          "Repeat",
+      "Audio output",           "Track ReplayGain", "Resampling filter",
+      "Reduced motion",         "Spectrum",         "Lyric offset"};
+  char offset[32];
+  snprintf(offset, sizeof(offset), "%+d ms", s->offset_ms);
+  const char *values[] = {s->background ? "On" : "Off",
+                          s->shuffle ? "On" : "Off",
+                          s->repeat == 1   ? "Track"
+                          : s->repeat == 2 ? "Queue"
+                                           : "Off",
+                          s->format[0] ? s->format
+                                       : "PipeWire · 48 kHz · F32 stereo",
+                          s->replaygain ? "On" : "Off",
+                          s->resampler ? "64 taps" : "32 taps",
+                          s->reduced_motion ? "On" : "Off",
+                          s->visualize ? "On" : "Off",
+                          offset};
+  int row_h = rows_spacing(bottom - top, 9);
+  int64_t now = motion_now();
+  double glide = motion_value(&c->selection, now);
+  for (int i = 0; i < 9; i++) {
+    int y = top + i * row_h;
+    double near = 1.0 - fabs(glide - i);
+    if (near < 0)
+      near = 0;
+    if (near > 1)
+      near = 1;
+    if (near > .02)
+      fill(p, y - 1, x - 2, row_h + 1, w + 4,
+           perceptual_mix(0x17131f, accent, .085 * near));
+    if (near > .02)
+      label(p, y, x - 2, 2, "▌", perceptual_mix(0x4b3d5f, accent, near), true);
+    label(p, y, x, w - 30, names[i], perceptual_mix(0xb8a9c4, 0xfff8ff, near),
+          near > .45);
+    label_right(p, y, x + w, 29, values[i], 0x9b8da8, false);
+    if (i != 8)
+      fill(p, y + row_h - 1, x, 1, w, 0x231d2d);
+  }
+  label(p, bottom - 1, x, w,
+        "Enter changes   ·   ← → adjusts value   ·   : for commands", 0x7f738c,
+        false);
+}
+
+static void eq_view(struct notcurses *nc, const State *s, int selected, int top,
+                    int bottom, unsigned accent) {
+  struct ncplane *p = notcurses_stdplane(nc);
+  int cols = (int)ncplane_dim_x(p);
+  int x, w;
+  metrics(cols, &x, &w);
+  int mid = (top + bottom) / 2;
+  int h = (bottom - top) / 2 - 1;
+  if (h < 2)
+    h = 2;
+  Bank bank = eq_design(&s->eq);
+  for (int i = 0; i < w; i++) {
+    double hz = 20 * pow(1000., i / (double)(w > 1 ? w - 1 : 1));
+    double db = eq_response(&bank, hz);
+    int y = mid - (int)round(fmin(1, fmax(-1, db / 18)) * h);
+    if (y < top)
+      y = top;
+    if (y > bottom - 2)
+      y = bottom - 2;
+    for (int yy = y; yy < mid; yy++)
+      fill(p, yy, x + i, 1, 1,
+           perceptual_mix(0x1a1423,
+                          perceptual_mix(accent, 0xc084fc,
+                                         (double)i / (w > 1 ? w - 1 : 1)),
+                          .18));
+    label(p, y, x + i, 1, "━", perceptual_mix(accent, 0xffffff, .06), true);
+  }
+  for (int grid = -12; grid <= 12; grid += 6) {
+    int y = mid - (int)round(grid / 18. * h);
+    fill(p, y, x, 1, w, 0x231d2d);
+  }
+  label_right(p, mid, x + w, 5, "0 dB", 0x615768, false);
+  label(
+      p, bottom - 2, x, w,
+      "20 Hz                              1 kHz                        20 kHz",
+      0x7f738c, false);
+  if (selected >= 0 && selected < s->eq.count) {
+    Band b = s->eq.band[selected];
+    char desc[160];
+    snprintf(desc, sizeof(desc), "%s  ·  %.0f Hz  ·  %+.1f dB  ·  Q %.2f",
+             s->eq.bypass ? "Bypassed" : "Peaking", b.hz, b.gain, b.q);
+    label(p, bottom, x, w, desc, 0xf8ecff, true);
+  }
+  label(p, top - 1, x, w, "↑ ↓ gain    ← → band    X bypass    : commands",
+        0x8b7d97, false);
+}
+
+static void lyrics_view(struct notcurses *nc, Collection *c, const State *s,
+                        int top, int bottom, unsigned accent) {
+  struct ncplane *p = notcurses_stdplane(nc);
+  int cols = (int)ncplane_dim_x(p);
+  int x, w;
+  metrics(cols, &x, &w);
+  const char *title = s->title[0] ? s->title : "Lyrics";
+  int64_t now = motion_now();
+  double glow = motion_value(&c->lyric_fade, now);
+  label(p, top + 1, x, w, title, 0xf6effb, true);
+  if (s->artist[0])
+    label(p, top + 2, x, w, s->artist, 0x9f92ab, false);
+  fill(p, top + 3, x, 1, 40, perceptual_mix(0x17131f, accent, .55));
+  if (!s->lyric[1][0]) {
+    label(p, (top + bottom) / 2, x, w,
+          s->source[0] && strcmp(s->source, "No lyrics available")
+              ? s->source
+              : "No lyrics yet.",
+          0xcfc3d9, false);
+    label(p, (top + bottom) / 2 + 2, x, w,
+          "Press : and run lyrics to search again.", 0x8f829b, false);
+  } else {
+    int mid = (top + bottom) / 2;
+    label(p, mid - 3, x, w, s->lyric[0], 0x786d85, false);
+    label(p, mid, x, w, s->lyric[1], 0xf2e9fa, true);
     if (s->lit > 0) {
       char prefix[384];
       snprintf(prefix, sizeof(prefix), "%.*s", s->lit, s->lyric[1]);
-      label(p, rows / 2, x, w, prefix, accent, true);
+      label(p, mid, x, w, prefix,
+            perceptual_mix(accent, 0xffffff, .10 + .12 * glow), true);
     }
-    label(p, rows / 2 + 3, x, w, s->lyric[2], 0xa396a9, false);
-    label(p, rows - 4, x, w, s->credit[0] ? s->credit : s->source, accent,
-          false);
-    label(p, rows - 3, x, w, s->song_url, accent, false);
-    label(p, rows - 2, x, w, s->curator_url, accent, false);
-  } else if (view) {
-    if (!page->count)
-      label(p, 4, x, w,
-            view == QUEUE ? "The queue is empty."
-                          : "Scan a music directory to fill your collection.",
-            0xc4bcca, false);
-    for (int i = 0; i < page->count; i++) {
-      int y = 3 + i * (rows >= 23 ? 2 : 1);
-      if (i == selected)
-        label(p, y, x, 2, "▌", accent, true);
-      label(p, y, x + 3, w - 3, page->items[i],
-            i == selected ? 0xfff8ff : 0xa79eaf, i == selected);
+    label(p, mid + 3, x, w, s->lyric[2], 0x786d85, false);
+  }
+  if (s->lyric[1][0]) {
+    if (s->credit[0])
+      label(p, bottom - 5, x, w, s->credit, accent, false);
+    else
+      label(p, bottom - 5, x, w, s->source, accent, false);
+    label(p, bottom - 4, x, w, s->song_url, 0x8f7e9d, false);
+    label(p, bottom - 3, x, w, s->curator_url, 0x8f7e9d, false);
+  }
+}
+
+static void help_view(struct notcurses *nc) {
+  struct ncplane *p = notcurses_stdplane(nc);
+  int rows = (int)ncplane_dim_y(p), cols = (int)ncplane_dim_x(p);
+  int x, w;
+  metrics(cols, &x, &w);
+  int top = rows >= 26 ? 5 : 3;
+  const char *keys[] = {"Space           Play / pause",
+                        "← →             Seek",
+                        "↑ ↓ / J K       Navigate",
+                        "Enter           Activate",
+                        "Esc             Back",
+                        "B               Albums",
+                        "T               Tracks",
+                        "U               Queue",
+                        "G               Playlists",
+                        "L               Lyrics",
+                        "E               Equalizer",
+                        "S               Settings",
+                        "I               Lyrics editor",
+                        "N / P           Next / previous",
+                        "F / H           Favourites / history",
+                        "A               Add to playlist",
+                        "C               Create playlist",
+                        ":               Command palette",
+                        "/               Search",
+                        "O               Open folder",
+                        "Q               Close interface"};
+  int columns = cols >= 90 ? 2 : 1;
+  int rows_per = (sizeof(keys) / sizeof(*keys) + columns - 1) / columns;
+  for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++)
+    label(p, top + (int)(i % rows_per) * 2,
+          x + (int)(i / rows_per) * (w / columns + 2), w / columns, keys[i],
+          0xd8ccdf, false);
+  label(p, rows - 6, x, w,
+        "The interface is intentionally quiet. Press ? to close this card.",
+        0x8b7d97, false);
+}
+
+/* ---------- palette ---------- */
+
+static void palette_refresh(Palette *p) {
+  p->count = command_suggest(p->text, p->matches, MAX_PALETTE);
+  if (p->selected >= p->count)
+    p->selected = p->count ? p->count - 1 : 0;
+}
+
+static void palette_open(Palette *p, int64_t now) {
+  p->open = true;
+  p->text[0] = 0;
+  p->selected = 0;
+  p->notice[0] = 0;
+  motion_set(&p->slide, 0);
+  motion_to(&p->slide, 1, 170, MOTION_OUT_CUBIC, now);
+  palette_refresh(p);
+}
+
+static const Command *palette_choice(Palette *p) {
+  if (!p->count)
+    return NULL;
+  return p->matches[p->selected];
+}
+
+static void palette_draw(Palette *p, struct notcurses *nc) {
+  if (p->plane) {
+    ncplane_destroy(p->plane);
+    p->plane = NULL;
+  }
+  if (!p->open)
+    return;
+  int rows = (int)ncplane_dim_y(notcurses_stdplane(nc));
+  int cols = (int)ncplane_dim_x(notcurses_stdplane(nc));
+  int width = cols > 84 ? 78 : cols - 4;
+  int height = 4 + (p->count ? p->count : 1);
+  if (height > rows - 6)
+    height = rows - 6;
+  if (height < 4 || width < 20)
+    return;
+  int64_t now = motion_now();
+  double slide = motion_value(&p->slide, now);
+  int y = rows - 3 - height + (int)round((1 - slide) * 4);
+  if (y < 0)
+    y = 0;
+  int x = (cols - width) / 2;
+  struct ncplane_options opt = {.y = y, .x = x, .rows = height, .cols = width};
+  struct ncplane *plane = ncplane_create(notcurses_stdplane(nc), &opt);
+  if (!plane)
+    return;
+  p->plane = plane;
+  ncplane_set_bg_rgb(plane, 0x211a2b);
+  ncplane_set_base(plane, " ", 0, ncplane_channels(plane));
+  fill(plane, 0, 0, height, width, 0x211a2b);
+  fill(plane, 0, 0, 1, width, 0x8e6cab);
+  unsigned accent = 0xd1a9ff;
+  label(plane, 1, 2, 2, ":", accent, true);
+  char input[300];
+  snprintf(input, sizeof(input), "%s▏", p->text);
+  label(plane, 1, 4, width - 6, input, 0xfff8ff, false);
+  fill(plane, 2, 2, 1, width - 4, 0x332941);
+  int slot = 0;
+  for (int i = 0; i < p->count && i < height - 4; i++, slot++) {
+    const Command *command = p->matches[i];
+    int row = 3 + slot;
+    bool chosen = i == p->selected;
+    if (chosen) {
+      fill(plane, row, 1, 1, width - 2, 0x3b2e4c);
+      fill(plane, row, 1, 1, 2, accent);
     }
-  } else {
-    const char *file = strrchr(s->track, '/');
-    int y = rows > 11 ? rows / 2 - 1 : 2;
-    if (!v->type)
-      label(p, y, v->text_x, cols - v->text_x - 1,
-            s->track[0] ? (s->title[0] ? s->title
-                           : file      ? file + 1
-                                       : s->track)
-                        : "Nothing playing",
-            0xfcf5ff, true);
-    label(p, y + 2, v->text_x, cols - v->text_x - 1,
-          s->track[0] ? s->artist : "Choose a track with the play command.",
-          0xc4bcca, false);
-    if (s->track[0])
-      label(p, y + 3, v->text_x, cols - v->text_x - 1, s->album, 0xad9daf,
-            false);
-    if (rows >= 22)
-      label(p, y + 6, v->text_x, cols - v->text_x - 1, s->lyric[1], accent,
+    char name[96];
+    if (command->args[0])
+      snprintf(name, sizeof(name), "%s  %s", command->name, command->args);
+    else
+      snprintf(name, sizeof(name), "%s", command->name);
+    label(plane, row, 4, 32, name, chosen ? 0xfff8ff : 0xcbbdd8, chosen);
+    label(plane, row, 38, width - 42, command->description,
+          chosen ? 0xd8c3ef : 0x8d7f99, false);
+  }
+  if (!p->count)
+    label(plane, 3, 4, width - 8, "No matching command", 0x9b8aa7, false);
+  label(plane, height - 1, 2, width - 4,
+        p->notice[0] ? p->notice
+                     : "↑↓ choose   ⇥ complete   ↵ run   esc dismiss",
+        p->notice[0] ? 0xf0a7b8 : 0x887a95, false);
+}
+
+/* ---------- command execution ---------- */
+
+static int parse_int(const char *text, int *value) {
+  char *end;
+  errno = 0;
+  long result = strtol(text, &end, 10);
+  if (errno || end == text || *end || result < INT32_MIN || result > INT32_MAX)
+    return -1;
+  *value = (int)result;
+  return 0;
+}
+
+static void palette_execute(Palette *p, Collection *c, State *s, State *page,
+                            int *view, int *selected, int *offset, bool *help,
+                            bool *quit) {
+  char line[256];
+  snprintf(line, sizeof(line), "%s", p->text);
+  char *start = line;
+  while (isspace((unsigned char)*start))
+    start++;
+  char *name = start;
+  while (*start && !isspace((unsigned char)*start))
+    start++;
+  if (*start)
+    *start++ = 0;
+  while (isspace((unsigned char)*start))
+    start++;
+  const Command *chosen = name[0] ? command_find(name) : NULL;
+  if (!chosen)
+    chosen = palette_choice(p);
+  if (!chosen) {
+    snprintf(p->notice, sizeof(p->notice), "No matching command");
+    return;
+  }
+  if ((!name[0] || !command_find(name)) && !*start) {
+    snprintf(p->text, sizeof(p->text), "%s%s", chosen->name,
+             chosen->args[0] && chosen->args[0] != '[' ? " " : "");
+    if (chosen->args[0] && chosen->args[0] != '[') {
+      palette_refresh(p);
+      snprintf(p->notice, sizeof(p->notice), "Add arguments, then press enter");
+      return;
+    }
+  }
+  Request command = {0};
+  bool close = true;
+  switch (chosen->kind) {
+  case COMMAND_VIEW:
+    *view = chosen->value;
+    *selected = *offset = 0;
+    page_request(c, *view, 0, page);
+    break;
+  case COMMAND_SEARCH:
+    if (!*start) {
+      snprintf(p->notice, sizeof(p->notice), "Type a search query");
+      close = false;
+      break;
+    }
+    snprintf(c->search, sizeof(c->search), "%.*s", 255, start);
+    *view = BROWSE;
+    *selected = *offset = 0;
+    page_request(c, *view, 0, page);
+    break;
+  case COMMAND_PLAY: {
+    if (!*start) {
+      snprintf(p->notice, sizeof(p->notice), "Type a path");
+      close = false;
+      break;
+    }
+    char absolute[PATH_MAX];
+    if (!realpath(start, absolute)) {
+      snprintf(p->notice, sizeof(p->notice), "Cannot open: %s",
+               strerror(errno));
+      close = false;
+      break;
+    }
+    command.cmd = PLAY;
+    snprintf(command.path, sizeof(command.path), "%s", absolute);
+    break;
+  }
+  case COMMAND_SEEK: {
+    int seconds;
+    if (parse_int(start, &seconds) < 0) {
+      snprintf(p->notice, sizeof(p->notice), "Seek takes whole seconds");
+      close = false;
+      break;
+    }
+    command.cmd = SEEK;
+    command.number = seconds;
+    break;
+  }
+  case COMMAND_VOLUME: {
+    int volume;
+    if (parse_int(start, &volume) < 0 || volume < 0 || volume > 100) {
+      snprintf(p->notice, sizeof(p->notice), "Volume is 0–100");
+      close = false;
+      break;
+    }
+    command.cmd = VOLUME;
+    command.number = volume;
+    break;
+  }
+  case COMMAND_TRANSPORT:
+    command.cmd = chosen->value;
+    break;
+  case COMMAND_CLEAR_QUEUE:
+    command.cmd = CLEAR;
+    break;
+  case COMMAND_FAVOURITE:
+    command.cmd = FAVORITE;
+    break;
+  case COMMAND_SHUFFLE:
+  case COMMAND_SPECTRUM:
+  case COMMAND_MOTION:
+  case COMMAND_BACKGROUND: {
+    int value;
+    if (!on_off(start, &value)) {
+      snprintf(p->notice, sizeof(p->notice), "Expected on or off");
+      close = false;
+      break;
+    }
+    command.cmd = chosen->kind == COMMAND_SHUFFLE    ? SHUFFLE
+                  : chosen->kind == COMMAND_SPECTRUM ? SPECTRUM
+                  : chosen->kind == COMMAND_MOTION   ? MOTION
+                                                     : BACKGROUND;
+    command.number = value;
+    break;
+  }
+  case COMMAND_REPEAT: {
+    int mode = !strcasecmp(start, "track")   ? 1
+               : !strcasecmp(start, "queue") ? 2
+               : !strcasecmp(start, "off")   ? 0
+                                             : -1;
+    if (mode < 0) {
+      snprintf(p->notice, sizeof(p->notice), "Use off, track or queue");
+      close = false;
+      break;
+    }
+    command.cmd = REPEAT;
+    command.number = mode;
+    break;
+  }
+  case COMMAND_EQ:
+    if (!strcasecmp(start, "bypass"))
+      command.cmd = EQ_BYPASS;
+    else if (!strcasecmp(start, "flat"))
+      command.cmd = EQ_FLAT;
+    else {
+      snprintf(p->notice, sizeof(p->notice), "Use eq flat or eq bypass");
+      close = false;
+    }
+    break;
+  case COMMAND_SCAN: {
+    char directory[PATH_MAX];
+    if (*start)
+      snprintf(directory, sizeof(directory), "%s", start);
+    else {
+      const char *home = getenv("HOME");
+      if (!home || snprintf(directory, sizeof(directory), "%s/Music", home) >=
+                       (int)sizeof(directory)) {
+        snprintf(p->notice, sizeof(p->notice), "No music directory");
+        close = false;
+        break;
+      }
+    }
+    if (!realpath(directory, command.path)) {
+      snprintf(p->notice, sizeof(p->notice), "Cannot scan: %s",
+               strerror(errno));
+      close = false;
+      break;
+    }
+    command.cmd = SCAN;
+    break;
+  }
+  case COMMAND_HELP:
+    *help = true;
+    break;
+  case COMMAND_QUIT:
+    *quit = true;
+    break;
+  }
+  if (command.cmd && exchange(c->control, command, s) < 0)
+    *quit = true;
+  if (s->error) {
+    snprintf(p->notice, sizeof(p->notice), "%.*s", 150, s->message);
+    close = false;
+  }
+  if (close)
+    p->open = false;
+}
+
+/* ---------- main composition ---------- */
+
+static void draw(struct notcurses *nc, const State *s, int64_t state_ms,
+                 bool help, Sleeve *v, const State *page, int selected,
+                 int view, Collection *c, bool full) {
+  struct ncplane *p = notcurses_stdplane(nc);
+  int rows = (int)ncplane_dim_y(p), cols = (int)ncplane_dim_x(p);
+  int x, w;
+  metrics(cols, &x, &w);
+  int64_t now = motion_now();
+  if (view != c->last_view) {
+    c->last_view = view;
+    if (s->reduced_motion)
+      motion_set(&c->view_mix, 1);
+    else {
+      motion_set(&c->view_mix, 0);
+      motion_to(&c->view_mix, 1, 220, MOTION_OUT_CUBIC, now);
+    }
+    motion_set(&c->selection, selected);
+  }
+  if (selected != (int)lround(c->selection.to)) {
+    if (s->reduced_motion)
+      motion_set(&c->selection, selected);
+    else
+      motion_to(&c->selection, selected, 120, MOTION_OUT_CUBIC, now);
+  }
+  double reveal = motion_value(&c->view_mix, now);
+  int slide = (int)round((1 - reveal) * 3);
+  for (int i = 0; i < 32; i++) {
+    c->spectrum[i] = s->spectrum[i] > c->spectrum[i] ? s->spectrum[i]
+                                                     : c->spectrum[i] * .90f;
+  }
+
+  if (w <= 0)
+    return;
+  unsigned target = v->accent ? v->accent : 0xb18cff;
+  if (view && c->theme.to)
+    target = c->theme.to;
+  unsigned accent = theme_tick(&c->theme, target, now, s->reduced_motion);
+  int bar = bar_top(rows);
+  int bottom = rows >= 13 ? bar - 2 : rows - 1;
+  if (full) {
+    ncplane_set_bg_rgb(p, 0x14111b);
+    ncplane_set_base(p, " ", 0, ncplane_channels(p));
+    ncplane_erase(p);
+    double drift = 0.5 + 0.5 * sin(now / 7200.);
+    unsigned tones[] = {
+        perceptual_mix(0x171320, accent, .18 + .06 * drift),
+        perceptual_mix(0x12101a, accent, .05), 0x0f0d16,
+        perceptual_mix(0x17131f, accent, .07 + .03 * (1 - drift))};
+    uint64_t corners[4] = {0};
+    for (int i = 0; i < 4; i++)
+      ncchannels_set_bg_rgb(&corners[i], tones[i]);
+    ncplane_gradient(p, 0, 0, rows, cols, " ", 0, corners[0], corners[1],
+                     corners[2], corners[3]);
+    sleeve_layout(v, nc, s, help || view, c->images);
+    if (help || view != ALBUMS)
+      gallery_clear(c);
+    title_layout(c, nc, view, rows, cols, x - 1, w);
+    if (c->title) {
+      ncplane_move_yx(c->title, (help ? -10 : 2) - slide, x - 1);
+      image_refresh(nc, c->title, c->title_image);
+    }
+  }
+  char eyebrow_text[48];
+  snprintf(eyebrow_text, sizeof(eyebrow_text), "%s",
+           help ? "Keyboard reference" : view_name(view));
+  if (full) {
+    eyebrow(p, 1, x, w, eyebrow_text, perceptual_mix(accent, 0xffffff, .05));
+    if (view == 0 && !help && s->favourite)
+      label(p, 1, x + w - 3, 3, "♥", accent, true);
+
+    if (help) {
+      help_view(nc);
+    } else if (view == ALBUMS) {
+      gallery(nc, c, page, c->title ? 8 : 4, bottom);
+    } else if (view == BACKGROUND) {
+      settings_view(nc, c, s, c->title ? 9 : 4, bottom, accent);
+    } else if (view == EQ) {
+      eq_view(nc, s, selected, c->title ? 9 : 4, bottom, accent);
+    } else if (view == FETCH) {
+      lyrics_view(nc, c, s, c->title ? 7 : 3, bottom, accent);
+    } else if (is_page(view)) {
+      draw_list(nc, c, page, c->title ? 9 : 4, bottom, accent);
+      if (view == BROWSE && c->search[0]) {
+        char query[280];
+        snprintf(query, sizeof(query), "Results for “%s”", c->search);
+        label(p, (c->title ? 7 : 2), x + slide, w, query, 0x8f819c, false);
+      }
+    } else if (s->track[0]) {
+      const char *file = strrchr(s->track, '/');
+      int y = v->text_y ? v->text_y : (rows > 20 ? rows / 2 - 1 : 3);
+      if (!v->type)
+        label(p, y + slide, v->text_x, cols - v->text_x - 1,
+              s->title[0] ? s->title
+              : file      ? file + 1
+                          : s->track,
+              0xfcf5ff, true);
+      bool compact = !v->type && !v->sub;
+      if (!v->sub) {
+        label(p, y + 2 + slide, v->text_x, cols - v->text_x - 1, s->artist,
+              0xc4bcca, false);
+        if (s->album[0])
+          label(p, y + 3 + slide, v->text_x, cols - v->text_x - 1, s->album,
+                0x9c8da8, false);
+      } else if (s->album[0]) {
+        label(p, y + (v->sub ? 8 : 4) + slide, v->text_x, cols - v->text_x - 1,
+              s->album, 0x9c8da8, false);
+      }
+      if (s->artist[0] || s->album[0])
+        fill(p,
+             y +
+                 (v->sub    ? 10
+                  : compact ? 4
+                            : 6) +
+                 slide,
+             v->text_x, 1, 14, perceptual_mix(0x17131f, accent, .65));
+    } else {
+      int middle = rows / 2;
+      label(p, middle - 2, x + slide, w, "The room is quiet.", 0xf6effb, true);
+      label(p, middle, x + slide, w,
+            "Choose a track from your collection or press :.", 0xa79ab2, false);
+      label(p, middle + 2, x + slide, w,
+            "O opens a folder · T searches the library", 0x7f738c, false);
+    }
+  }
+  playbar(nc, s, state_ms, now, accent);
+  if (view == 0 && s->track[0]) {
+    int y = v->text_y ? v->text_y : (rows > 20 ? rows / 2 - 1 : 3);
+    int lyric_y = y + (v->sub ? 12 : s->album[0] ? 5 : 8) + slide;
+    if (s->lyric[1][0] && lyric_y < bottom) {
+      label(p, lyric_y, v->text_x, cols - v->text_x - 1, s->lyric[1], accent,
             true);
-    if (rows >= 10) {
-      if (rows >= 25 && s->playing && s->visualize) {
-        const char *bars[] = {" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"};
-        for (int i = 0; i < 32 && i < w; i++)
-          label(p, rows - 6, x + i, 1, bars[(int)(s->spectrum[i] * 8)], accent,
+      if (s->lit > 0) {
+        char prefix[384];
+        snprintf(prefix, sizeof(prefix), "%.*s", s->lit, s->lyric[1]);
+        label(p, lyric_y, v->text_x, cols - v->text_x - 1, prefix,
+              perceptual_mix(accent, 0xffffff, .12), true);
+      }
+    }
+    if (rows >= 22 && s->playing && s->visualize) {
+      int base = bottom - 1;
+      int bands = 32;
+      if (bands > cols - v->text_x - 1)
+        bands = cols - v->text_x - 1;
+      for (int i = 0; i < bands; i++) {
+        label(p, base, v->text_x + i, 1, "·",
+              perceptual_mix(accent, 0x0f0d16, .55), false);
+        int level = (int)ceilf(c->spectrum[i] * 4);
+        for (int j = 0; j < level; j++)
+          label(p, base - j, v->text_x + i, 1, "█",
+                perceptual_mix(accent, 0xffffff, j == level - 1 ? .18 : 0),
                 false);
       }
-      int progress = s->duration_us
-                         ? (int)(w * (double)s->position_us / s->duration_us)
-                         : 0;
-      for (int i = 0; i < w; i++)
-        label(p, rows - 4, x + i, 1, "━", i < progress ? 0xd4b1ff : 0x514556,
-              false);
-      char line[160];
-      char heart[24] = "";
-      if (s->track[0])
-        snprintf(heart, sizeof(heart), "%s  %d plays", s->favourite ? "♥" : "♡",
-                 s->plays);
-      int sec = (int)(s->position_us / 1000000),
-          end = (int)(s->duration_us / 1000000);
-      snprintf(line, sizeof(line), "%s     %d:%02d  /  %d:%02d     %d%%",
-               s->playing ? "Ⅱ" : "▶", sec / 60, sec % 60, end / 60, end % 60,
-               s->volume);
-      label(p, rows - 2, x, w, line, 0xece4fb, false);
-      if (w > 24)
-        label(p, rows - 2, x + w - 18, 18, heart, 0xc9b5dc, false);
     }
   }
 }
-typedef struct {
-  int mode;
-  char text[PATH_MAX], notice[192];
-  struct ncplane *plane;
-} Prompt;
-enum { FILE_PROMPT = 1, SEARCH_PROMPT, COMMAND_PROMPT, PLAYLIST_PROMPT };
-static void prompt_draw(Prompt *p, struct notcurses *nc) {
+
+/* ---------- prompts ---------- */
+
+static void prompt_draw(Prompt *p, struct notcurses *nc, int64_t now) {
+  (void)now;
   if (p->plane) {
     ncplane_destroy(p->plane);
     p->plane = NULL;
   }
   if (!p->mode && !p->notice[0])
     return;
-  unsigned h, w;
-  notcurses_term_dim_yx(nc, &h, &w);
+  int h = (int)ncplane_dim_y(notcurses_stdplane(nc));
+  int w = (int)ncplane_dim_x(notcurses_stdplane(nc));
   if (h < 4 || w < 8)
     return;
-  unsigned width = w > 80 ? 76 : w - 4;
+  int width = w > 80 ? 76 : w - 4;
   struct ncplane_options opt = {
-      .y = (int)h - 4, .x = (int)(w - width) / 2, .rows = 3, .cols = width};
+      .y = h - 4, .x = (w - width) / 2, .rows = 3, .cols = width};
   p->plane = ncplane_create(notcurses_stdplane(nc), &opt);
   if (!p->plane)
     return;
-  ncplane_set_bg_rgb(p->plane, 0x372e42);
+  ncplane_set_bg_rgb(p->plane, 0x2b2137);
   ncplane_set_base(p->plane, " ", 0, ncplane_channels(p->plane));
-  label(p->plane, 0, 1, width - 2,
-        p->mode == FILE_PROMPT      ? "OPEN TRACK OR FOLDER"
-        : p->mode == SEARCH_PROMPT  ? "SEARCH COLLECTION"
-        : p->mode == COMMAND_PROMPT ? "GO TO"
-                                    : "NOTICE",
-        0xd6adf8, true);
-  label(p->plane, 1, 1, width - 2, p->mode ? p->text : p->notice, 0xfff7ff,
+  fill(p->plane, 0, 0, 3, width, 0x2b2137);
+  fill(p->plane, 0, 0, 1, width, 0xb78cff);
+  label(p->plane, 0, 2, width - 4,
+        p->mode == FILE_PROMPT     ? "OPEN"
+        : p->mode == SEARCH_PROMPT ? "SEARCH"
+                                   : "NEW PLAYLIST",
+        0xe6cfff, true);
+  label(p->plane, 1, 2, width - 4, p->mode ? p->text : p->notice, 0xfff8ff,
         false);
-  if (p->mode == COMMAND_PROMPT)
-    label(p->plane, 2, 1, width - 2,
-          "Albums · Tracks · Queue · Lyrics · Equalizer · Settings", 0xb5a8c0,
-          false);
+  label(p->plane, 2, 2, width - 4, "Enter confirm   ·   Esc dismiss", 0x9b8aa8,
+        false);
 }
+
+static bool structural_change(const State *a, const State *b, int view) {
+  if (strcmp(a->track, b->track) || strcmp(a->title, b->title) ||
+      strcmp(a->artist, b->artist) || strcmp(a->album, b->album) ||
+      strcmp(a->format, b->format) || a->scanning != b->scanning ||
+      memcmp(&a->eq, &b->eq, sizeof(a->eq)))
+    return true;
+  if (view == FETCH &&
+      (strcmp(a->lyric[1], b->lyric[1]) || strcmp(a->source, b->source) ||
+       strcmp(a->credit, b->credit)))
+    return true;
+  if (view == BACKGROUND &&
+      (a->background != b->background || a->shuffle != b->shuffle ||
+       a->repeat != b->repeat || a->replaygain != b->replaygain ||
+       a->resampler != b->resampler || a->reduced_motion != b->reduced_motion ||
+       a->visualize != b->visualize || a->offset_ms != b->offset_ms))
+    return true;
+  return false;
+}
+
+/* ---------- event loop ---------- */
+
 int interface_run(int fd) {
   State s;
   if (exchange(fd, (Request){.cmd = ATTACH}, &s) < 0)
@@ -364,25 +1224,46 @@ int interface_run(int fd) {
   Sleeve sleeve = {0};
   Collection collection = {.control = controls, .images = images_open()};
   Prompt prompt = {0};
+  Palette palette = {0};
+  motion_set(&collection.selection, 0);
+  motion_set(&collection.view_mix, 1);
+  motion_set(&collection.lyric_fade, 1);
+  motion_set(&palette.slide, 0);
   notcurses_mice_enable(nc, NCMICE_BUTTON_EVENT | NCMICE_DRAG_EVENT);
   State page = {0};
   int view = 0, selected = 0, offset = 0;
   int result = 0;
+  int64_t state_ms = motion_now(), last_full = 0;
+  bool force_full = true;
   struct pollfd fds[] = {{fd, POLLIN, 0},
                          {notcurses_inputready_fd(nc), POLLIN, 0},
                          {images_fd(collection.images), POLLIN, 0}};
   while (!quit) {
-    if (dirty) {
-      draw(nc, &s, help, &sleeve, &page, selected, view, &collection);
-      prompt_draw(&prompt, nc);
+    int64_t now = motion_now();
+    bool animate = animations_active(&collection, &palette, &s);
+    bool full = force_full;
+    if (!full && motion_active(&collection.selection))
+      full = true;
+    if (!full && motion_active(&collection.view_mix))
+      full = true;
+    if (!full && collection.theme.moving && now - last_full >= 100)
+      full = true;
+    if (full)
+      last_full = now;
+    if (dirty || animate) {
+      draw(nc, &s, state_ms, help, &sleeve, &page, selected, view, &collection,
+           full);
+      palette_draw(&palette, nc);
+      prompt_draw(&prompt, nc, now);
       notcurses_render(nc);
       dirty = false;
+      force_full = false;
     }
-    int wake = poll(fds, 3, collection.theme.moving ? 17 : -1);
-    if (!wake) {
-      dirty = true;
+    animate = animations_active(&collection, &palette, &s);
+    int timeout = animate ? FRAME_MS : -1;
+    int wake = poll(fds, 3, timeout);
+    if (!wake)
       continue;
-    }
     if (wake < 0) {
       if (errno == EINTR)
         continue;
@@ -393,12 +1274,32 @@ int interface_run(int fd) {
       eventfd_t n;
       eventfd_read(fds[2].fd, &n);
       dirty = true;
+      force_full = true;
     }
     if (fds[0].revents) {
       int scanning = s.scanning;
-      if (recv(fd, &s, sizeof(s), MSG_TRUNC) != sizeof(s)) {
+      State incoming;
+      if (recv(fd, &incoming, sizeof(incoming), MSG_TRUNC) !=
+          sizeof(incoming)) {
         result = 1;
         break;
+      }
+      if (structural_change(&s, &incoming, view))
+        force_full = true;
+      s = incoming;
+      state_ms = motion_now();
+      if (!strcmp(s.lyric[1], " "))
+        memset(s.lyric[1], 0, sizeof(s.lyric[1]));
+      if (strcmp(collection.last_lyric, s.lyric[1])) {
+        snprintf(collection.last_lyric, sizeof(collection.last_lyric), "%s",
+                 s.lyric[1]);
+        if (s.reduced_motion)
+          motion_set(&collection.lyric_fade, 1);
+        else {
+          motion_set(&collection.lyric_fade, 0);
+          motion_to(&collection.lyric_fade, 1, 350, MOTION_OUT_CUBIC,
+                    motion_now());
+        }
       }
       dirty = true;
       if (is_page(view) && scanning != s.scanning)
@@ -415,6 +1316,76 @@ int interface_run(int fd) {
         if (input.evtype == NCTYPE_RELEASE)
           continue;
         Request cmd = {0};
+
+        if (palette.open) {
+          if (key == NCKEY_ESC) {
+            palette.open = false;
+            dirty = true;
+            continue;
+          }
+          if (key == NCKEY_ENTER || key == '\n') {
+            palette_execute(&palette, &collection, &s, &page, &view, &selected,
+                            &offset, &help, &quit);
+            force_full = true;
+            if (is_page(view))
+              page_request(&collection, view, offset, &page);
+            if (help)
+              palette.open = false;
+            dirty = true;
+            continue;
+          }
+          if (key == NCKEY_UP ||
+              (ncinput_ctrl_p(&input) && key == 'p' && palette.count)) {
+            if (palette.count)
+              palette.selected =
+                  (palette.selected + palette.count - 1) % palette.count;
+            dirty = true;
+            continue;
+          }
+          if (key == NCKEY_DOWN ||
+              (ncinput_ctrl_p(&input) && key == 'n' && palette.count)) {
+            if (palette.count)
+              palette.selected = (palette.selected + 1) % palette.count;
+            dirty = true;
+            continue;
+          }
+          if (key == '\t') {
+            const Command *choice = palette_choice(&palette);
+            if (choice) {
+              snprintf(palette.text, sizeof(palette.text), "%s%s", choice->name,
+                       choice->args[0] ? " " : "");
+              palette.selected = 0;
+              palette_refresh(&palette);
+            }
+            dirty = true;
+            continue;
+          }
+          if (key == NCKEY_BACKSPACE || key == 127) {
+            size_t len = strlen(palette.text);
+            if (len) {
+              while (--len &&
+                     ((unsigned char)palette.text[len] & 0xc0) == 0x80) {
+              }
+              palette.text[len] = 0;
+              palette.notice[0] = 0;
+              palette.selected = 0;
+              palette_refresh(&palette);
+            }
+            dirty = true;
+            continue;
+          }
+          if (key >= 32 && key < 0x110000 &&
+              strlen(palette.text) + strlen(input.utf8) <
+                  sizeof(palette.text)) {
+            strcat(palette.text, input.utf8);
+            palette.selected = 0;
+            palette.notice[0] = 0;
+            palette_refresh(&palette);
+            dirty = true;
+          }
+          continue;
+        }
+
         if (prompt.mode) {
           if (key == NCKEY_ESC) {
             prompt.mode = 0;
@@ -448,17 +1419,6 @@ int interface_run(int fd) {
               snprintf(cmd.path, sizeof(cmd.path), "%.*s", 128, prompt.text);
               view = PLAYLISTS;
               break;
-            case COMMAND_PROMPT: {
-              const char *names[] = {"albums", "tracks",    "queue",
-                                     "lyrics", "equalizer", "settings"};
-              int views[] = {ALBUMS, BROWSE, QUEUE, FETCH, EQ, BACKGROUND};
-              for (int i = 0; i < 6; i++)
-                if (!strncasecmp(names[i], prompt.text, strlen(prompt.text))) {
-                  view = views[i];
-                  break;
-                }
-              break;
-            }
             }
             prompt.mode = 0;
             if (cmd.cmd && exchange(controls, cmd, &s) < 0) {
@@ -468,6 +1428,7 @@ int interface_run(int fd) {
             if (s.error)
               snprintf(prompt.notice, sizeof(prompt.notice), "%.*s", 191,
                        s.message);
+            force_full = true;
             if (is_page(view)) {
               selected = offset = 0;
               page_request(&collection, view, 0, &page);
@@ -488,25 +1449,37 @@ int interface_run(int fd) {
           continue;
         }
         prompt.notice[0] = 0;
+        force_full = true;
         if (ncinput_ctrl_p(&input) && (key == 'k' || key == 'K'))
           key = 11;
         if (key == NCKEY_SCROLL_UP)
           key = NCKEY_UP;
         if (key == NCKEY_SCROLL_DOWN)
           key = NCKEY_DOWN;
-        // Basic Vim-style navigation; the rest of the bindings stay literal.
         if (key == 'j')
           key = NCKEY_DOWN;
         else if (key == 'k')
           key = NCKEY_UP;
+
         switch (key) {
+        case ':':
+          palette_open(&palette, motion_now());
+          if (s.reduced_motion)
+            motion_set(&palette.slide, 1);
+          help = false;
+          break;
+        case 11:
+          palette_open(&palette, motion_now());
+          if (s.reduced_motion)
+            motion_set(&palette.slide, 1);
+          help = false;
+          break;
         case 'g':
         case 'G':
           view = PLAYLISTS;
           help = false;
           offset = selected = 0;
-          if (page_request(&collection, view, 0, &page) < 0)
-            quit = true;
+          page_request(&collection, view, 0, &page);
           break;
         case 'c':
           if (view != PLAYLISTS)
@@ -534,40 +1507,42 @@ int interface_run(int fd) {
           view = FAVOURITES;
           help = false;
           offset = selected = 0;
-          if (page_request(&collection, view, 0, &page) < 0)
-            quit = true;
+          page_request(&collection, view, 0, &page);
           break;
         case 'h':
         case 'H':
           view = RECENT;
           help = false;
           offset = selected = 0;
-          if (page_request(&collection, view, 0, &page) < 0)
-            quit = true;
+          page_request(&collection, view, 0, &page);
           break;
         case '/':
         case 'o':
         case 'O':
-        case 11:
-          prompt.mode = key == '/'  ? SEARCH_PROMPT
-                        : key == 11 ? COMMAND_PROMPT
-                                    : FILE_PROMPT;
+          prompt.mode = key == '/' ? SEARCH_PROMPT : FILE_PROMPT;
           prompt.text[0] = 0;
           help = false;
           break;
         case NCKEY_BUTTON1: {
-          int rows = ncplane_dim_y(notcurses_stdplane(nc)),
-              cols = ncplane_dim_x(notcurses_stdplane(nc));
-          int x = cols >= 60 ? 4 : 1, w = cols - 2 * x;
-          if (!view && s.duration_us > 0 && input.y == rows - 4 &&
-              input.x >= x && input.x < x + w) {
+          int rows = (int)ncplane_dim_y(notcurses_stdplane(nc));
+          int cols = (int)ncplane_dim_x(notcurses_stdplane(nc));
+          int x, w;
+          metrics(cols, &x, &w);
+          int bar = bar_top(rows);
+          int cx = cols / 2;
+          if (s.duration_us > 0 && input.y == bar && input.x >= x &&
+              input.x < x + w) {
             cmd.cmd = SEEK_ABS;
             snprintf(
                 cmd.path, sizeof(cmd.path), "%lld",
                 (long long)(s.duration_us *
                             ((input.x - x) / (double)(w > 1 ? w - 1 : 1))));
-          } else if (!view && input.y == rows - 2)
+          } else if (input.y == bar + 2 && abs(input.x - (cx - 12)) <= 2)
+            cmd.cmd = PREVIOUS;
+          else if (input.y == bar + 2 && abs(input.x - cx) <= 2)
             cmd.cmd = TOGGLE;
+          else if (input.y == bar + 2 && abs(input.x - (cx + 11)) <= 2)
+            cmd.cmd = NEXT;
           else if (view == EQ && w > 1 && s.eq.count) {
             double hz =
                 20 *
@@ -590,6 +1565,7 @@ int interface_run(int fd) {
         case 'I':
           sleeve_destroy(&sleeve);
           gallery_clear(&collection);
+          title_destroy(&collection);
           editor_run(nc, fd, controls, &s);
           break;
         case 's':
@@ -642,8 +1618,7 @@ int interface_run(int fd) {
                                               : QUEUE;
           help = false;
           offset = selected = 0;
-          if (page_request(&collection, view, 0, &page) < 0)
-            quit = true;
+          page_request(&collection, view, 0, &page);
           break;
         case NCKEY_UP:
         case NCKEY_DOWN:
@@ -763,12 +1738,6 @@ int interface_run(int fd) {
         case 'P':
           cmd.cmd = PREVIOUS;
           break;
-        case NCKEY_RESIZE:
-          notcurses_refresh(nc, NULL, NULL);
-          break;
-        case ' ':
-          cmd.cmd = TOGGLE;
-          break;
         case NCKEY_LEFT:
         case NCKEY_RIGHT:
           if (view == BACKGROUND && selected == 8) {
@@ -781,8 +1750,13 @@ int interface_run(int fd) {
                        s.eq.count;
             break;
           }
+          if (view)
+            continue;
           cmd.cmd = SEEK;
           cmd.number = key == NCKEY_LEFT ? -5 : 5;
+          break;
+        case ' ':
+          cmd.cmd = TOGGLE;
           break;
         case '+':
         case '-':
@@ -793,6 +1767,12 @@ int interface_run(int fd) {
           if (cmd.number < 0)
             cmd.number = 0;
           break;
+        case NCKEY_RESIZE:
+          notcurses_refresh(nc, NULL, NULL);
+          title_destroy(&collection);
+          gallery_clear(&collection);
+          sleeve_destroy(&sleeve);
+          break;
         default:
           continue;
         }
@@ -801,15 +1781,22 @@ int interface_run(int fd) {
           quit = true;
           break;
         }
+        if (cmd.cmd == SEEK || cmd.cmd == SEEK_ABS || cmd.cmd == PICK ||
+            cmd.cmd == PLAY)
+          state_ms = motion_now();
         if (cmd.cmd && s.error)
           snprintf(prompt.notice, sizeof(prompt.notice), "%.*s", 191,
                    s.message);
         dirty = true;
       }
     }
+    state_ms = motion_now();
   }
   if (prompt.plane)
     ncplane_destroy(prompt.plane);
+  if (palette.plane)
+    ncplane_destroy(palette.plane);
+  title_destroy(&collection);
   sleeve_destroy(&sleeve);
   gallery_clear(&collection);
   images_close(collection.images);

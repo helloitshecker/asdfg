@@ -212,6 +212,8 @@ static const sd_bus_vtable player[] = {
     SD_BUS_VTABLE_END};
 static void *service(void *ptr) {
   Desktop *d = ptr;
+  State hello;
+  exchange(d->fd, (Request){.cmd = INTERNAL}, &hello);
   if (sd_bus_open_user(&d->bus) < 0 ||
       sd_bus_add_object_vtable(d->bus, NULL, OBJECT, ROOT, root, d) < 0 ||
       sd_bus_add_object_vtable(d->bus, NULL, OBJECT, PLAYER, player, d) < 0 ||

@@ -59,7 +59,7 @@ mouse clicks seek, toggle playback and adjust the equalizer.
 | f | Toggle the current track's favourite state |
 | + / − | Volume |
 | / | Search |
-| Ctrl+K | Command palette |
+| : or Ctrl+K | Command palette with live suggestions |
 | O | Open a file or folder |
 | ? | Contextual help |
 | Q | Close the interface |
@@ -73,6 +73,28 @@ file.
 Typography falls back to native cells when the terminal cannot display pixel
 graphics. Artwork loading happens on a worker thread; only visible images are
 decoded and transferred.
+
+### Command palette
+
+Press `:` anywhere (or Ctrl+K). The palette filters commands as you type,
+ranks prefix and subsequence matches, and explains the selected action. `Tab`
+completes the command, `↑`/`↓` choose a suggestion, and `Enter` runs it. Commands
+with arguments are completed first; for example, `:vol`, `Tab`, `55`, `Enter`
+sets the volume to 55. Supported commands include views, `search QUERY`,
+`play PATH`, `seek ±SECONDS`, `volume 0-100`, transport, `shuffle on|off`,
+`repeat off|track|queue`, `scan [DIR]`, `eq flat|bypass`, `background on|off`,
+`favourite`, `help` and `quit`.
+
+### Motion
+
+Animations use monotonic time and easing rather than frame counters. While
+playback or an interaction is animating, the client draws on a 60 fps cadence
+and updates the progress bar, lyric highlight, selection and palette between
+authoritative daemon states. Full composition frames (background, artwork and
+pixel type) run only when structure changes; when nothing is moving the client
+sleeps on its event descriptors. Artwork-derived colour still transitions over
+800 ms, with the background refreshed at a lower cadence to avoid re-uploading
+album art on every frame.
 
 ## Command line
 
@@ -106,7 +128,11 @@ commands.
 The first command after login starts a detached daemon in
 `$XDG_RUNTIME_DIR/asdfg/`. The interface holds a lease; if the last interactive
 client disappears, the daemon persists the paused session and exits, which stops
-output. Set `continue_playback_after_close = true` in
+output. One-shot commands also stop an idle daemon when they disconnect; a CLI
+`play` keeps it alive until playback ends, and `daemon start` pins it until an
+explicit stop. Attaching a client or starting the daemon revalidates indexed
+roots asynchronously; unchanged files are skipped, and inotify watches are
+re-armed for the running session. Set `continue_playback_after_close = true` in
 `$XDG_CONFIG_HOME/asdfg/config.toml` (or `asdfg background on`) to keep playback
 and MPRIS available after the interface closes. Reopening reconnects to the same
 daemon and restores its state. `asdfg daemon stop` always stops it.
@@ -142,20 +168,23 @@ lyrics; Word-level highlighting when genuine word timings exist; local
 sidecars and embedded lyrics; asynchronous retrieval from LRCLIB, public Better
 Lyrics cache entries and Unison with required attribution; a 16-filter
 parametric EQ with AutoEQ import and measured response; ReplayGain volume
-filtering; an FFT spectrum from the actual output buffer; MPRIS; and the lyrics
-editor.
+filtering; an FFT spectrum from the actual output buffer; MPRIS; the lyrics
+editor; a time-based 60 fps motion system with partial-frame redraw; and a
+fuzzy `:` command palette.
 
 Not implemented or not verified: gapless transitions and crossfade;
-configurable keybindings and Vim navigation modes; genre/folder/most-played
-views; MPRIS album-art export; device hotplug
-recovery beyond stream errors; bit-perfect output (the app never claims it);
-ETag revalidation for Unison caches; and provider integrations that lack a
-lawful public interface (see `docs/LYRICS.md`). Gapless/crossfade and inotify
-are the largest remaining gaps.
+configurable keybindings and full Vim navigation modes; genre/folder/most-played
+views; MPRIS album-art export; device hotplug recovery beyond stream errors;
+bit-perfect output (the app never claims it); ETag revalidation for Unison
+caches; and provider integrations that lack a lawful public interface (see
+`docs/LYRICS.md`). Gapless/crossfade and playlist management are the largest
+remaining gaps.
 
 Tests cover LRC/TTML parsing and timing, the LRCLIB response matcher, EQ design
-and measured gain, the daemon's last-lease lifecycle in both background modes,
-SQLite indexing/search/queue persistence, and CLI protocol round trips. Audio
+and measured gain, command-palette ranking and motion easing, the daemon's
+lease lifecycle (including one-shot scan teardown), SQLite
+indexing/search/queue/playlist persistence, inotify add/remove, and CLI
+protocol round trips. Audio
 has been exercised through the host PipeWire graph with generated signals, and
 the Kitty interface has been validated by screenshots for playback, album
 browsing, settings and artwork. These are functional checks, not a substitute

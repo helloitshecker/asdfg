@@ -57,7 +57,9 @@ Cover art from embedded pictures and `cover`/`folder`/`front` files, scaled
 without distortion; asynchronous bounded image loading; quantized accent colour;
 OKLab interpolation; 800 ms theme transition with adaptive frame scheduling;
 gradient background; Pango/HarfBuzz-shaped pixel headlines with native-cell
-fallback; screenshot-verified Kitty rendering.
+fallback; screenshot-verified Kitty rendering. A 60 fps time-based motion scheduler,
+full/partial frame separation, animated selection and a centred Cider-style
+playback bar were added after the first screenshot pass.
 
 ### Library — partial
 
@@ -67,8 +69,9 @@ extraction, album/artist grouping, FTS5 search, album grid, tracklist, favourite
 recently played, play counts, user playlists (create/add/play), duplicates in the
 queue, persistent paused session, recursive inotify watches with 500 ms
 debounce, overflow-triggered full rescan, stale-row pruning (guarded against
-empty/unmounted roots), additive schema migration, cancellation flag on
-shutdown.
+empty/unmounted roots), asynchronous incremental revalidation on client attach
+to re-arm watches without re-reading unchanged metadata, additive schema
+migration, cancellation flag on shutdown.
 Missing: genre/folder views, most-played view, playlist rename/remove and
 reordering, duplicate detection UI, disconnected-storage reminders, progress
 percentages during a scan. `library scan` waits and reports completion via CLI.
@@ -102,8 +105,8 @@ stereo channel display, sensitivity control.
 Complete: MPRIS play/pause/stop/next/previous/seek/set-position/volume/shuffle/
 repeat/metadata/position/status; verified over `busctl` in a private session bus;
 background playback; session persistence; favourites; playlists; CLI control;
-command palette for view navigation; playlist browsing and creation;
-queue reordering; mouse seeking.
+a `:`/Ctrl+K command palette with fuzzy suggestions and Tab completion;
+playlist browsing and creation; queue reordering; mouse seeking.
 Missing: MPRIS album artwork, configurable keybindings, Vim navigation mode,
 playlist management beyond create/add/play, an explicit daemon autostart unit
 (the app starts it on demand).

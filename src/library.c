@@ -530,6 +530,11 @@ int library_played(Library *l, const char *path, State *s) {
     s->plays = sqlite3_column_int(q, 1);
   }
   sqlite3_finalize(q);
+  q = query(l->db, "SELECT id FROM queue WHERE path=? ORDER BY id LIMIT 1");
+  sqlite3_bind_text(q, 1, path, -1, SQLITE_STATIC);
+  if (sqlite3_step(q) == SQLITE_ROW)
+    l->cursor = sqlite3_column_int64(q, 0);
+  sqlite3_finalize(q);
   return 0;
 }
 int library_stats(Library *l, const char *path, State *s) {

@@ -50,7 +50,8 @@ enum command {
   PLAYLIST_TRACKS,
   PLAYLIST_CREATE,
   PLAYLIST_ADD,
-  PLAYLIST_PLAY
+  PLAYLIST_PLAY,
+  INTERNAL
 };
 typedef struct {
   uint32_t version, id, cmd;

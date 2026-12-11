@@ -84,7 +84,10 @@ int main(int argc, char **argv) {
       start = false;
     } else if (!strcmp(argv[2], "status"))
       start = false;
-    else if (strcmp(argv[2], "start"))
+    else if (!strcmp(argv[2], "start")) {
+      req.cmd = ATTACH;
+      req.number = 1;
+    } else
       goto usage;
   } else if (argc >= 2 && !strcmp(argv[1], "status") &&
              (argc == 2 || (argc == 3 && !strcmp(argv[2], "--json"))))

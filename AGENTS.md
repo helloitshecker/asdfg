@@ -5,6 +5,9 @@
 * The interface never draws the application name. Branding exists only in `--about`.
 * Playback stops when the last interactive client disconnects unless
   `continue_playback_after_close` is true. A short CLI request is not a lease.
+  Idle one-shot daemons exit after their client disconnects; playback and an
+  explicit `daemon start` keep one alive. The MPRIS connection is internal and
+  must not count as a client.
 * Audio only advances from consumed output. Lyrics, spectrum and position use
   the audible clock, not the decoder head.
 * The PipeWire process callback allocates nothing, blocks on no mutex, performs
@@ -29,6 +32,12 @@
   polling. Cancellation is cooperative (atomic flag or generation counter).
 * Persist via atomic writes or SQLite transactions. Never write to the working
   directory.
+* Keep 60 fps motion time-based. Use partial frames for progress, lyrics,
+  selection and palette motion; repaint the ambient background, artwork and
+  pixel typography only on full frames. Re-blit cached visuals after a full
+  repaint instead of re-rasterizing Pango text every frame.
+* The command catalogue belongs in `commands.c` so ranking stays testable; UI
+  execution must validate arguments and never shell out.
 * Keep one event loop per subsystem role; integrate descriptors with `poll`
   rather than creating nested competing loops.
 

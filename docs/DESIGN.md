@@ -50,13 +50,28 @@ Lyrics remain native cells for reliable word-level highlighting; the immersive
 view achieves scale through spacing and composition rather than pretending
 cell text has font sizes.
 
+## Command palette
+
+`:` and Ctrl+K open a translucent elevated command card. It filters a typed
+catalogue with prefix-first and subsequence ranking, shows a one-line
+description per command, and supports Tab completion, arrow selection and
+Enter execution. Argument-taking commands are completed before execution, so
+the palette remains useful for paths and numeric values without a second
+modal. The card slides up over 170 ms; its suggestions update on each key.
+
 ## Motion and redraw
 
-Notcurses buffers changes and renders only when the client marks state dirty.
-The client loop polls with an infinite timeout unless a theme transition is
-active. Input never waits for animation. There are no implicit timers that
-re-render the full interface while idle. Image transfers happen when the
-artwork identity changes, not on every redraw.
+Animations use `CLOCK_MONOTONIC` and eased scalar interpolation, so the same
+motion looks correct at any sample rate. Active motion is sampled on a 16 ms
+cadence; idle clients block indefinitely on their event descriptors. The
+renderer separates **full composition frames** from **partial frames**. A full
+frame repaints the ambient gradient, artwork and pixel typography; a partial
+frame updates only the playback bar, current lyric, visualizer and command
+palette. This keeps 60 fps progress and selection motion from re-uploading the
+album cover every frame and avoids needless terminal output. Full frames
+refresh cached pixels only when their backing cells have been repainted, which
+is why artwork survives partial animation frames. Input never waits for an
+animation. There are no implicit timers that re-render while idle.
 
 ## Input and accessibility
 

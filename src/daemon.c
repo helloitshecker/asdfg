@@ -27,7 +27,7 @@ int serve(int ready) {
   sigaction(SIGTERM, &action, NULL);
   sigaction(SIGINT, &action, NULL);
   struct pollfd slots[68];
-  bool interactive[65] = {0};
+  bool interactive[65] = {0}, internal[65] = {0};
   for (size_t i = 0; i < 65; i++)
     slots[i] = (struct pollfd){.fd = -1, .events = POLLIN};
   slots[0].fd = endpoint(true);
@@ -53,7 +53,8 @@ int serve(int ready) {
       return 1;
     close(ready);
   }
-  int leases = 0;
+  int leases = 0, clients = 0;
+  bool explicit_service = false, had_client = false, startup_scan = false;
   Audio *audio = NULL;
   Desktop *desktop = desktop_start();
   State broadcast = {0};
@@ -95,6 +96,7 @@ int serve(int ready) {
       audio = NULL;
       state.playing = 0;
     }
+    bool playback_ended = !audio && !state.playing;
     if (advance) {
       char path[PATH_MAX];
       bool replay = state.repeat == 1 && *state.track && !slots[65].revents;
@@ -117,9 +119,14 @@ int serve(int ready) {
         }
       }
     }
+    if (playback_ended && had_client && clients == 0 && !background_setting() &&
+        !explicit_service && state.scanning == 0)
+      ending = 1;
     if (slots[0].revents & POLLIN) {
       int fd = accept4(slots[0].fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
       if (fd >= 0) {
+        ++clients;
+        had_client = true;
         size_t i = 1;
         while (i < 65 && slots[i].fd >= 0)
           ++i;
@@ -141,6 +148,15 @@ int serve(int ready) {
       state.error = 0;
       state.message[0] = 0;
       switch (req.cmd) {
+      case INTERNAL:
+        if (!internal[i]) {
+          internal[i] = true;
+          if (clients > 0)
+            --clients;
+          if (clients == 0)
+            had_client = false;
+        }
+        break;
       case DEVICE:
       case REPLAYGAIN:
       case RESAMPLER: {
@@ -408,9 +424,16 @@ int serve(int ready) {
           audio_volume(audio, state.volume);
         break;
       case ATTACH:
-        if (!interactive[i]) {
+        if (req.number == 1) {
+          explicit_service = true;
+        } else if (!interactive[i]) {
           interactive[i] = true;
           ++leases;
+        }
+        if (!startup_scan && library.root_count > 0 && !library.scanning &&
+            library_rescan(&library) == 0) {
+          state.scanning = 1;
+          startup_scan = true;
         }
         break;
       case STATUS:
@@ -428,10 +451,17 @@ int serve(int ready) {
     disconnected:
       close(fd);
       slots[i].fd = -1;
-      if (interactive[i]) {
+      if (!internal[i] && clients > 0)
+        --clients;
+      if (internal[i]) {
+        internal[i] = false;
+      } else if (interactive[i]) {
         interactive[i] = false;
         if (!--leases && !background_setting())
           ending = 1;
+      } else if (clients == 0 && !background_setting() && !explicit_service &&
+                 (!audio || !state.playing)) {
+        ending = 1;
       }
     }
     if (strcmp(state.track, broadcast.track))

@@ -18,6 +18,16 @@ PY
 attach
 for _ in {1..50}; do "$app" daemon status 2>/dev/null || break; sleep .02; done
 if "$app" daemon status; then exit 1; fi
+mkdir -p "$root/empty"
+"$app" library scan "$root/empty" >/dev/null
+for _ in {1..100}; do
+  "$app" daemon status >/dev/null 2>&1 || break
+  sleep .02
+done
+if "$app" daemon status >/dev/null 2>&1; then
+  echo "one-shot scan left a daemon behind" >&2
+  exit 1
+fi
 mkdir -p "$XDG_CONFIG_HOME/asdfg"
 echo 'continue_playback_after_close = true' >"$XDG_CONFIG_HOME/asdfg/config.toml"
 "$app" daemon start

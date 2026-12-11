@@ -27,6 +27,7 @@ with tempfile.TemporaryDirectory() as temp:
         stream.writeframes(bytes(44100 * 2))
     try:
         run("library", "scan", str(music))
+        run("daemon", "start")
         for attempt in range(40):
             if "Silver Lake.wav" in run("library", "Silver"):
                 break

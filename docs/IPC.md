@@ -55,6 +55,7 @@ shipped in one binary. Any future incompatible change must bump `version`.
 | `SHUFFLE`, `REPEAT` | mode | Transport modes |
 | `DEVICE`, `REPLAYGAIN`, `RESAMPLER`, `MOTION`, `SPECTRUM`, `LYRIC_OFFSET` | setting | Persisted playback settings |
 | `BACKGROUND` | 0/1 | Write the background-playback preference |
+| `INTERNAL` | — | Mark the MPRIS connection as non-counting service traffic |
 
 Paged queries return at most eight items per reply; the client advances `number`
 until a shorter page arrives. FTS input is bound as a parameter; invalid FTS
@@ -73,7 +74,11 @@ last lease:
   reconnection.
 
 Kernel socket close detects client crashes and terminal closes without relying
-on a quit command. Explicit `SHUTDOWN` works in both modes. A single daemon is
+on a quit command. Short commands do not pin an idle daemon: when the last
+client disconnects and no audio is playing, the daemon exits (unless the
+background setting or an explicit `daemon start` keeps it). A CLI `play` keeps
+the daemon until playback ends or is paused. Explicit `SHUTDOWN` works in both
+modes. A single daemon is
 enforced with a non-blocking exclusive lock; the lock file is private and the
 socket is unlinked only after the lock is acquired, so a stale socket is
 recoverable. Starting a client when no daemon exists double-forks a detached
