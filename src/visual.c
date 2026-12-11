@@ -3,8 +3,11 @@
 #include <libavformat/avformat.h>
 #include <libswscale/swscale.h>
 #include <pango/pangocairo.h>
+#include <pthread.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static struct ncvisual *picture(const AVPacket *pkt, enum AVCodecID id,
                                 unsigned *accent) {
@@ -103,8 +106,8 @@ static struct ncvisual *load_image(const char *track, unsigned *accent) {
   avformat_close_input(&fmt);
   return img;
 }
-static struct ncplane *place(struct notcurses *nc, struct ncvisual *image,
-                             int y, int x, int rows, int cols) {
+struct ncplane *image_place(struct notcurses *nc, struct ncvisual *image, int y,
+                            int x, int rows, int cols) {
   struct ncplane_options box = {.y = y, .x = x, .rows = rows, .cols = cols};
   struct ncplane *p = ncplane_create(notcurses_stdplane(nc), &box);
   if (!p)
@@ -152,7 +155,7 @@ static struct ncplane *headline(struct notcurses *nc, const char *text, int y,
       pixels[i] = (pixels[i] & 0xff000000) | 0x00ffffff;
     struct ncvisual *img = ncvisual_from_rgba(pixels, h, w * 4, w);
     if (img) {
-      p = place(nc, img, y, x, rows, cols);
+      p = image_place(nc, img, y, x, rows, cols);
       ncvisual_destroy(img);
     }
   }
@@ -167,22 +170,21 @@ void sleeve_destroy(Sleeve *v) {
     ncplane_destroy(v->art);
   if (v->type)
     ncplane_destroy(v->type);
-  if (v->image)
-    ncvisual_destroy(v->image);
   *v = (Sleeve){0};
 }
-void sleeve_layout(Sleeve *v, struct notcurses *nc, const State *s,
-                   bool hidden) {
+void sleeve_layout(Sleeve *v, struct notcurses *nc, const State *s, bool hidden,
+                   Images *images) {
   const char *path = hidden ? "" : s->track;
   unsigned rows, cols;
   notcurses_term_dim_yx(nc, &rows, &cols);
-  if (!strcmp(path, v->path) && (int)rows == v->rows && (int)cols == v->cols)
+  unsigned color = 0;
+  struct ncvisual *image = *path ? image_get(images, 0, path, &color) : NULL;
+  if (image == v->image && !strcmp(path, v->path) && (int)rows == v->rows &&
+      (int)cols == v->cols)
     return;
   if (strcmp(path, v->path)) {
     sleeve_destroy(v);
     snprintf(v->path, sizeof(v->path), "%s", path);
-    if (*path)
-      v->image = load_image(path, &v->accent);
   } else {
     if (v->art)
       ncplane_destroy(v->art);
@@ -191,12 +193,14 @@ void sleeve_layout(Sleeve *v, struct notcurses *nc, const State *s,
     v->art = v->type = NULL;
   }
   v->rows = rows;
+  v->image = image;
+  v->accent = color;
   v->cols = cols;
   v->text_x = cols >= 60 ? 4 : 1;
   if (!*path || rows < 17 || cols < 45)
     return;
   if (v->image && cols >= 70) {
-    v->art = place(nc, v->image, 4, 3, rows - 10, cols / 2 - 4);
+    v->art = image_place(nc, v->image, 4, 3, rows - 10, cols / 2 - 4);
     if (v->art)
       v->text_x = cols / 2 + 2;
   }
@@ -206,4 +210,102 @@ void sleeve_layout(Sleeve *v, struct notcurses *nc, const State *s,
                      : file      ? file + 1
                                  : path,
                      rows / 2 - 5, v->text_x, 5, cols - v->text_x - 2);
+}
+
+// UI changes slot assignments. The single loader publishes immutable visuals;
+// only the UI evicts them, so borrowed pointers survive until its next request.
+typedef struct {
+  char path[PATH_MAX];
+  bool pending;
+  struct ncvisual *image;
+  unsigned accent;
+} Slot;
+struct Images {
+  Slot slots[5];
+  pthread_mutex_t lock;
+  pthread_cond_t changed;
+  pthread_t worker;
+  bool stop;
+  int notify;
+};
+static void *image_worker(void *ptr) {
+  Images *c = ptr;
+  pthread_mutex_lock(&c->lock);
+  while (!c->stop) {
+    int i = 0;
+    while (i < 5 && !c->slots[i].pending)
+      ++i;
+    if (i == 5) {
+      pthread_cond_wait(&c->changed, &c->lock);
+      continue;
+    }
+    Slot *s = &c->slots[i];
+    char path[PATH_MAX];
+    strcpy(path, s->path);
+    s->pending = false;
+    pthread_mutex_unlock(&c->lock);
+    unsigned accent = 0;
+    struct ncvisual *img = load_image(path, &accent);
+    pthread_mutex_lock(&c->lock);
+    if (!strcmp(path, s->path) && !s->pending) {
+      s->image = img;
+      s->accent = accent;
+      eventfd_write(c->notify, 1);
+    } else if (img)
+      ncvisual_destroy(img);
+  }
+  pthread_mutex_unlock(&c->lock);
+  return NULL;
+}
+Images *images_open(void) {
+  Images *c = calloc(1, sizeof(*c));
+  if (!c)
+    return NULL;
+  c->notify = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  if (c->notify < 0 || pthread_mutex_init(&c->lock, NULL) ||
+      pthread_cond_init(&c->changed, NULL) ||
+      pthread_create(&c->worker, NULL, image_worker, c)) {
+    if (c->notify >= 0)
+      close(c->notify);
+    free(c);
+    return NULL;
+  }
+  return c;
+}
+int images_fd(Images *c) { return c ? c->notify : -1; }
+struct ncvisual *image_get(Images *c, int i, const char *path,
+                           unsigned *color) {
+  if (!c)
+    return NULL;
+  pthread_mutex_lock(&c->lock);
+  Slot *s = &c->slots[i];
+  if (strcmp(path, s->path)) {
+    if (s->image)
+      ncvisual_destroy(s->image);
+    strcpy(s->path, path);
+    s->image = NULL;
+    s->accent = 0;
+    s->pending = !!*path;
+    pthread_cond_signal(&c->changed);
+  }
+  struct ncvisual *image = s->image;
+  *color = s->accent;
+  pthread_mutex_unlock(&c->lock);
+  return image;
+}
+void images_close(Images *c) {
+  if (!c)
+    return;
+  pthread_mutex_lock(&c->lock);
+  c->stop = true;
+  pthread_cond_signal(&c->changed);
+  pthread_mutex_unlock(&c->lock);
+  pthread_join(c->worker, NULL);
+  for (int i = 0; i < 5; i++)
+    if (c->slots[i].image)
+      ncvisual_destroy(c->slots[i].image);
+  close(c->notify);
+  pthread_cond_destroy(&c->changed);
+  pthread_mutex_destroy(&c->lock);
+  free(c);
 }

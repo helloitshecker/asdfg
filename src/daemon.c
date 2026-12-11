@@ -177,6 +177,19 @@ int serve(int ready) {
         fetcher_request(fetcher, &state);
         break;
       case QUEUE:
+      case DETAIL: {
+        if (req.cmd == DETAIL) {
+          State detail = state;
+          if (library_path(&library, req.number, detail.track) < 0)
+            detail.error = 1;
+          if (send(fd, &detail, sizeof(detail), MSG_NOSIGNAL) != sizeof(detail))
+            goto disconnected;
+          continue;
+        }
+        [[fallthrough]];
+      }
+      case ALBUMS:
+      case ALBUM_TRACKS:
       case BROWSE: {
         State page = state;
         if (library_page(&library, &req, &page) < 0) {

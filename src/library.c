@@ -285,7 +285,15 @@ int library_finish(Library *l) {
 }
 int library_page(Library *l, const Request *r, State *s) {
   const char *stmt =
-      r->cmd == QUEUE
+      r->cmd == ALBUMS
+          ? "SELECT min(id),CASE WHEN album='' THEN 'Singles' ELSE album END "
+            "FROM tracks GROUP BY album,artist ORDER BY album COLLATE "
+            "NOCASE,artist COLLATE NOCASE LIMIT 4 OFFSET ?1"
+      : r->cmd == ALBUM_TRACKS
+          ? "SELECT id,title FROM tracks WHERE (album,artist)=(SELECT "
+            "album,artist FROM tracks WHERE id=?2) ORDER BY path LIMIT 8 "
+            "OFFSET ?1"
+      : r->cmd == QUEUE
           ? "SELECT q.id,coalesce(t.title,q.path) FROM queue q LEFT JOIN "
             "tracks t ON t.path=q.path ORDER BY q.id LIMIT 8 OFFSET ?1"
       : r->path[0] ? "SELECT t.id,t.title FROM tracks t JOIN search ON "

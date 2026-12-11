@@ -32,7 +32,10 @@ enum command {
   SHUFFLE,
   REPEAT,
   SEEK_ABS,
-  BACKGROUND
+  BACKGROUND,
+  ALBUMS,
+  ALBUM_TRACKS,
+  DETAIL
 };
 typedef struct {
   uint32_t version, id, cmd;

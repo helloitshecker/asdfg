@@ -6,6 +6,7 @@
 #include <notcurses/notcurses.h>
 #include <poll.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <wchar.h>
@@ -39,8 +40,88 @@ static void label(struct ncplane *p, int y, int x, int width, const char *s,
     used += cells;
   }
 }
+typedef struct {
+  int64_t id;
+  char path[PATH_MAX];
+  struct ncvisual *image;
+  struct ncplane *plane;
+} Tile;
+typedef struct {
+  Tile tiles[4];
+  int rows, cols, control;
+  Images *images;
+  char album[32], search[256];
+} Collection;
+static void gallery_clear(Collection *c) {
+  for (int i = 0; i < 4; i++)
+    if (c->tiles[i].plane) {
+      ncplane_destroy(c->tiles[i].plane);
+      c->tiles[i].plane = NULL;
+    }
+}
+static void gallery(struct notcurses *nc, Collection *c, const State *page,
+                    int selected, int rows, int cols) {
+  int columns = cols >= 64 ? 2 : 1, lines = (4 + columns - 1) / columns;
+  int w = (cols - 4) / columns, h = (rows - 4) / lines;
+  if (rows != c->rows || cols != c->cols) {
+    gallery_clear(c);
+    c->rows = rows;
+    c->cols = cols;
+  }
+  for (int i = 0; i < 4; i++) {
+    Tile *t = &c->tiles[i];
+    int64_t id = i < page->count ? page->ids[i] : 0;
+    bool changed = t->id != id;
+    if (changed) {
+      if (t->plane)
+        ncplane_destroy(t->plane);
+      *t = (Tile){.id = id};
+      State detail;
+      if (id &&
+          exchange(c->control, (Request){.cmd = DETAIL, .number = (int)id},
+                   &detail) == 0 &&
+          !detail.error)
+        strcpy(t->path, detail.track);
+    }
+    if (!id)
+      continue;
+    int x = 2 + i % columns * w, y = 3 + i / columns * h;
+    unsigned accent = 0;
+    struct ncvisual *img = image_get(c->images, i + 1, t->path, &accent);
+    if (img != t->image && t->plane) {
+      ncplane_destroy(t->plane);
+      t->plane = NULL;
+    }
+    t->image = img;
+    if (!t->plane && img && w >= 4 && h >= 3)
+      t->plane = image_place(nc, img, y, x, h - 2, w - 2);
+    struct ncplane *p = notcurses_stdplane(nc);
+    if (!img && h >= 3)
+      label(p, y + h / 2 - 1, x + 2, w - 4, "♪", 0xa389b1, true);
+    label(p, y + h - 2, x, w - 1, page->items[i],
+          selected == i ? 0xffe5ff : 0xc4b4cb, selected == i);
+    if (selected == i)
+      label(p, y + h - 1, x, w - 1, "━━━━", accent ? accent : 0xbd9bdd, true);
+  }
+  if (!page->count)
+    label(notcurses_stdplane(nc), 4, 2, cols - 4,
+          "No albums yet. Press O to open a music folder.", 0xc4bcca, false);
+}
+static bool is_page(int view) {
+  return view == QUEUE || view == BROWSE || view == ALBUMS ||
+         view == ALBUM_TRACKS;
+}
+static int page_request(Collection *c, int view, int offset, State *page) {
+  Request r = {.cmd = view, .number = offset};
+  if (view == ALBUM_TRACKS)
+    strcpy(r.path, c->album);
+  if (view == BROWSE)
+    strcpy(r.path, c->search);
+  return exchange(c->control, r, page);
+}
 static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
-                 const State *page, int selected, int view) {
+                 const State *page, int selected, int view,
+                 Collection *collection) {
   struct ncplane *p = notcurses_stdplane(nc);
   int rows = ncplane_dim_y(p), cols = ncplane_dim_x(p);
   int x = cols >= 60 ? 4 : 1, w = cols - 2 * x;
@@ -49,7 +130,9 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
   ncplane_erase(p);
   if (w <= 0)
     return;
-  sleeve_layout(v, nc, s, help || view);
+  sleeve_layout(v, nc, s, help || view, collection->images);
+  if (help || view != ALBUMS)
+    gallery_clear(collection);
   unsigned accent = v->accent ? v->accent : 0xc5abfc;
   uint64_t corners[4] = {0};
   unsigned tones[] = {((accent >> 2) & 0x3f3f3f), 0x191823, 0x14121b, 0x19151d};
@@ -58,13 +141,15 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
   ncplane_gradient(p, 0, 0, rows, cols, " ", 0, corners[0], corners[1],
                    corners[2], corners[3]);
   label(p, 1, x, w,
-        help                 ? "REFERENCE"
-        : view == BROWSE     ? "COLLECTION"
-        : view == QUEUE      ? "UP NEXT"
-        : view == FETCH      ? "LYRICS"
-        : view == EQ         ? "FREQUENCY RESPONSE"
-        : view == BACKGROUND ? "SETTINGS"
-                             : "NOW PLAYING",
+        help                   ? "REFERENCE"
+        : view == BROWSE       ? "COLLECTION"
+        : view == ALBUMS       ? "ALBUMS"
+        : view == ALBUM_TRACKS ? "TRACKLIST"
+        : view == QUEUE        ? "UP NEXT"
+        : view == FETCH        ? "LYRICS"
+        : view == EQ           ? "FREQUENCY RESPONSE"
+        : view == BACKGROUND   ? "SETTINGS"
+                               : "NOW PLAYING",
         accent, true);
   if (help) {
     const char *keys[] = {
@@ -74,6 +159,8 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
         "Q          Close interface"};
     for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++)
       label(p, 4 + (int)i * 2, x, w, keys[i], 0xece4fb, false);
+  } else if (view == ALBUMS) {
+    gallery(nc, collection, page, selected, rows, cols);
   } else if (view == BACKGROUND) {
     const char *names[] = {"Continue playback after closing the interface",
                            "Shuffle", "Repeat", "Audio output"};
@@ -170,7 +257,44 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
       label(p, rows - 2, x, w, line, 0xece4fb, false);
     }
   }
-  notcurses_render(nc);
+}
+typedef struct {
+  int mode;
+  char text[PATH_MAX], notice[192];
+  struct ncplane *plane;
+} Prompt;
+enum { FILE_PROMPT = 1, SEARCH_PROMPT, COMMAND_PROMPT };
+static void prompt_draw(Prompt *p, struct notcurses *nc) {
+  if (p->plane) {
+    ncplane_destroy(p->plane);
+    p->plane = NULL;
+  }
+  if (!p->mode && !p->notice[0])
+    return;
+  unsigned h, w;
+  notcurses_term_dim_yx(nc, &h, &w);
+  if (h < 4 || w < 8)
+    return;
+  unsigned width = w > 80 ? 76 : w - 4;
+  struct ncplane_options opt = {
+      .y = (int)h - 4, .x = (int)(w - width) / 2, .rows = 3, .cols = width};
+  p->plane = ncplane_create(notcurses_stdplane(nc), &opt);
+  if (!p->plane)
+    return;
+  ncplane_set_bg_rgb(p->plane, 0x372e42);
+  ncplane_set_base(p->plane, " ", 0, ncplane_channels(p->plane));
+  label(p->plane, 0, 1, width - 2,
+        p->mode == FILE_PROMPT      ? "OPEN TRACK OR FOLDER"
+        : p->mode == SEARCH_PROMPT  ? "SEARCH COLLECTION"
+        : p->mode == COMMAND_PROMPT ? "GO TO"
+                                    : "NOTICE",
+        0xd6adf8, true);
+  label(p->plane, 1, 1, width - 2, p->mode ? p->text : p->notice, 0xfff7ff,
+        false);
+  if (p->mode == COMMAND_PROMPT)
+    label(p->plane, 2, 1, width - 2,
+          "Albums · Tracks · Queue · Lyrics · Equalizer · Settings", 0xb5a8c0,
+          false);
 }
 int interface_run(int fd) {
   State s;
@@ -188,21 +312,32 @@ int interface_run(int fd) {
   }
   bool help = false, quit = false, dirty = true;
   Sleeve sleeve = {0};
+  Collection collection = {.control = controls, .images = images_open()};
+  Prompt prompt = {0};
+  notcurses_mice_enable(nc, NCMICE_BUTTON_EVENT | NCMICE_DRAG_EVENT);
   State page = {0};
   int view = 0, selected = 0, offset = 0;
   int result = 0;
   struct pollfd fds[] = {{fd, POLLIN, 0},
-                         {notcurses_inputready_fd(nc), POLLIN, 0}};
+                         {notcurses_inputready_fd(nc), POLLIN, 0},
+                         {images_fd(collection.images), POLLIN, 0}};
   while (!quit) {
     if (dirty) {
-      draw(nc, &s, help, &sleeve, &page, selected, view);
+      draw(nc, &s, help, &sleeve, &page, selected, view, &collection);
+      prompt_draw(&prompt, nc);
+      notcurses_render(nc);
       dirty = false;
     }
-    if (poll(fds, 2, -1) < 0) {
+    if (poll(fds, 3, -1) < 0) {
       if (errno == EINTR)
         continue;
       result = 1;
       break;
+    }
+    if (fds[2].revents) {
+      eventfd_t n;
+      eventfd_read(fds[2].fd, &n);
+      dirty = true;
     }
     if (fds[0].revents) {
       int scanning = s.scanning;
@@ -211,8 +346,8 @@ int interface_run(int fd) {
         break;
       }
       dirty = true;
-      if ((view == QUEUE || view == BROWSE) && scanning != s.scanning)
-        exchange(controls, (Request){.cmd = view, .number = offset}, &page);
+      if (is_page(view) && scanning != s.scanning)
+        page_request(&collection, view, offset, &page);
     }
     if (fds[1].revents) {
       ncinput input;
@@ -225,10 +360,126 @@ int interface_run(int fd) {
         if (input.evtype == NCTYPE_RELEASE)
           continue;
         Request cmd = {0};
+        if (prompt.mode) {
+          if (key == NCKEY_ESC) {
+            prompt.mode = 0;
+            dirty = true;
+            continue;
+          }
+          if (key == NCKEY_ENTER || key == '\n') {
+            switch (prompt.mode) {
+            case FILE_PROMPT: {
+              char file[PATH_MAX];
+              const char *path = prompt.text, *home = getenv("HOME");
+              if (!strncmp(path, "~/", 2) && home &&
+                  snprintf(file, sizeof(file), "%s/%s", home, path + 2) <
+                      (int)sizeof(file))
+                path = file;
+              if (realpath(path, cmd.path)) {
+                cmd.cmd = PLAY;
+                view = 0;
+              } else
+                snprintf(prompt.notice, sizeof(prompt.notice),
+                         "Cannot open path: %s", strerror(errno));
+              break;
+            }
+            case SEARCH_PROMPT:
+              view = BROWSE;
+              snprintf(collection.search, sizeof(collection.search), "%.*s",
+                       255, prompt.text);
+              break;
+            case COMMAND_PROMPT: {
+              const char *names[] = {"albums", "tracks",    "queue",
+                                     "lyrics", "equalizer", "settings"};
+              int views[] = {ALBUMS, BROWSE, QUEUE, FETCH, EQ, BACKGROUND};
+              for (int i = 0; i < 6; i++)
+                if (!strncasecmp(names[i], prompt.text, strlen(prompt.text))) {
+                  view = views[i];
+                  break;
+                }
+              break;
+            }
+            }
+            if (is_page(view)) {
+              selected = offset = 0;
+              page_request(&collection, view, 0, &page);
+            }
+            prompt.mode = 0;
+            if (cmd.cmd && exchange(controls, cmd, &s) < 0) {
+              quit = true;
+              result = 1;
+            }
+            if (s.error)
+              snprintf(prompt.notice, sizeof(prompt.notice), "%.*s", 191,
+                       s.message);
+          } else if (key == NCKEY_BACKSPACE || key == 127) {
+            size_t len = strlen(prompt.text);
+            if (len) {
+              while (--len &&
+                     ((unsigned char)prompt.text[len] & 0xc0) == 0x80) {
+              }
+              prompt.text[len] = 0;
+            }
+          } else if (key >= 32 && key < 0x110000 &&
+                     strlen(prompt.text) + strlen(input.utf8) <
+                         sizeof(prompt.text))
+            strcat(prompt.text, input.utf8);
+          dirty = true;
+          continue;
+        }
+        prompt.notice[0] = 0;
+        if (ncinput_ctrl_p(&input) && (key == 'k' || key == 'K'))
+          key = 11;
+        if (key == NCKEY_SCROLL_UP)
+          key = NCKEY_UP;
+        if (key == NCKEY_SCROLL_DOWN)
+          key = NCKEY_DOWN;
         switch (key) {
+        case '/':
+        case 'o':
+        case 'O':
+        case 11:
+          prompt.mode = key == '/'  ? SEARCH_PROMPT
+                        : key == 11 ? COMMAND_PROMPT
+                                    : FILE_PROMPT;
+          prompt.text[0] = 0;
+          help = false;
+          break;
+        case NCKEY_BUTTON1: {
+          int rows = ncplane_dim_y(notcurses_stdplane(nc)),
+              cols = ncplane_dim_x(notcurses_stdplane(nc));
+          int x = cols >= 60 ? 4 : 1, w = cols - 2 * x;
+          if (!view && s.duration_us > 0 && input.y == rows - 4 &&
+              input.x >= x && input.x < x + w) {
+            cmd.cmd = SEEK_ABS;
+            snprintf(
+                cmd.path, sizeof(cmd.path), "%lld",
+                (long long)(s.duration_us *
+                            ((input.x - x) / (double)(w > 1 ? w - 1 : 1))));
+          } else if (!view && input.y == rows - 2)
+            cmd.cmd = TOGGLE;
+          else if (view == EQ && w > 1 && s.eq.count) {
+            double hz =
+                20 *
+                pow(1000., fmax(0, fmin(1, (input.x - x) / (double)(w - 1))));
+            selected = 0;
+            for (int i = 1; i < s.eq.count; i++)
+              if (fabs(log(s.eq.band[i].hz / hz)) <
+                  fabs(log(s.eq.band[selected].hz / hz)))
+                selected = i;
+            cmd.cmd = EQ;
+            cmd.number = selected;
+            double gain =
+                (rows / 2 - input.y) * 18. / (rows > 12 ? (rows - 9) / 2 : 1);
+            snprintf(cmd.path, sizeof(cmd.path), "%.1f",
+                     fmax(-18, fmin(18, gain)));
+          }
+          break;
+        }
         case 'i':
         case 'I':
           sleeve_destroy(&sleeve);
+          gallery_clear(&collection);
           editor_run(nc, fd, controls, &s);
           break;
         case 's':
@@ -247,7 +498,11 @@ int interface_run(int fd) {
         case NCKEY_ESC:
           if (help)
             help = false;
-          else
+          else if (view == ALBUM_TRACKS) {
+            view = ALBUMS;
+            selected = offset = 0;
+            page_request(&collection, view, offset, &page);
+          } else
             view = 0;
           break;
         case 'e':
@@ -268,12 +523,16 @@ int interface_run(int fd) {
           break;
         case 'b':
         case 'B':
+        case 't':
+        case 'T':
         case 'u':
         case 'U':
-          view = (key == 'b' || key == 'B') ? BROWSE : QUEUE;
+          view = (key == 'b' || key == 'B')   ? ALBUMS
+                 : (key == 't' || key == 'T') ? BROWSE
+                                              : QUEUE;
           help = false;
           offset = selected = 0;
-          if (exchange(controls, (Request){.cmd = view}, &page) < 0)
+          if (page_request(&collection, view, 0, &page) < 0)
             quit = true;
           break;
         case NCKEY_UP:
@@ -289,18 +548,18 @@ int interface_run(int fd) {
                      s.eq.band[selected].gain + (key == NCKEY_UP ? .5 : -.5));
             break;
           }
-          if (view != BROWSE && view != QUEUE)
+          if (!is_page(view))
             continue;
           if (key == NCKEY_UP && selected > 0)
             --selected;
           else if (key == NCKEY_DOWN && selected + 1 < page.count)
             ++selected;
           else {
-            int next = offset + (key == NCKEY_UP ? -8 : 8);
+            int step = view == ALBUMS ? 4 : 8;
+            int next = offset + (key == NCKEY_UP ? -step : step);
             State candidate;
             if (next >= 0 &&
-                exchange(controls, (Request){.cmd = view, .number = next},
-                         &candidate) == 0 &&
+                page_request(&collection, view, next, &candidate) == 0 &&
                 candidate.count) {
               offset = next;
               page = candidate;
@@ -325,7 +584,15 @@ int interface_run(int fd) {
             }
             break;
           }
-          if (view != BROWSE || !page.count)
+          if (view == ALBUMS && page.count) {
+            snprintf(collection.album, sizeof(collection.album), "%lld",
+                     (long long)page.ids[selected]);
+            view = ALBUM_TRACKS;
+            selected = offset = 0;
+            page_request(&collection, view, offset, &page);
+            break;
+          }
+          if ((view != BROWSE && view != ALBUM_TRACKS) || !page.count)
             continue;
           cmd.cmd = PICK;
           cmd.number = (int)page.ids[selected];
@@ -383,11 +650,18 @@ int interface_run(int fd) {
           quit = true;
           break;
         }
+        if (cmd.cmd && s.error)
+          snprintf(prompt.notice, sizeof(prompt.notice), "%.*s", 191,
+                   s.message);
         dirty = true;
       }
     }
   }
+  if (prompt.plane)
+    ncplane_destroy(prompt.plane);
   sleeve_destroy(&sleeve);
+  gallery_clear(&collection);
+  images_close(collection.images);
   notcurses_stop(nc);
   close(controls);
   return result;
