@@ -16,7 +16,13 @@ enum command {
   VOLUME,
   NEXT,
   PREVIOUS,
-  QUEUE
+  QUEUE,
+  SCAN,
+  BROWSE,
+  PICK,
+  ENQUEUE,
+  REMOVE,
+  CLEAR
 };
 typedef struct {
   uint32_t version, id, cmd;
@@ -28,6 +34,9 @@ typedef struct {
   int32_t error, playing, volume;
   int64_t position_us, duration_us;
   char track[PATH_MAX], message[256], title[256], artist[256], album[256];
+  int32_t count, scanning;
+  int64_t ids[8];
+  char items[8][192];
 } State;
 int endpoint(bool server);
 int connect_daemon(bool start);

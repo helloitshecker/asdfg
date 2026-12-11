@@ -1,4 +1,5 @@
 #include "audio.h"
+#include "library.h"
 #include "player.h"
 #include <ctype.h>
 #include <errno.h>
@@ -8,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t ending;
@@ -51,32 +53,60 @@ int serve(int ready) {
   struct sigaction action = {.sa_handler = terminate};
   sigaction(SIGTERM, &action, NULL);
   sigaction(SIGINT, &action, NULL);
-  struct pollfd slots[65];
+  struct pollfd slots[66];
   bool interactive[65] = {0};
   for (size_t i = 0; i < 65; i++)
     slots[i] = (struct pollfd){.fd = -1, .events = POLLIN};
   slots[0].fd = endpoint(true);
   if (slots[0].fd < 0)
     return 1;
+  State state = {.version = 1, .volume = 80};
+  Library library = {0};
+  if (library_open(&library, &state) < 0)
+    return 1;
+  slots[65] = (struct pollfd){.fd = library.notify, .events = POLLIN};
   if (ready >= 0) {
     if (write(ready, "1", 1) != 1)
       return 1;
     close(ready);
   }
-  State state = {.version = 1, .volume = 80};
   int leases = 0;
   Audio *audio = NULL;
   State broadcast = {0};
   while (!ending) {
-    if (poll(slots, 65, audio && state.playing ? 150 : -1) < 0) {
+    if (poll(slots, 66, audio && state.playing ? 150 : -1) < 0) {
       if (errno == EINTR)
         continue;
       return 1;
     }
+    bool advance = false;
+    if (slots[65].revents) {
+      int result = library_finish(&library);
+      state.scanning = 0;
+      advance = result > 0;
+      if (result < 0) {
+        state.error = 1;
+        strcpy(state.message, "Library scan incomplete or no playable tracks");
+      }
+    }
     if (audio && !audio_snapshot(audio, &state)) {
+      advance |= !state.error;
       audio_close(audio);
       audio = NULL;
       state.playing = 0;
+    }
+    if (advance) {
+      char path[PATH_MAX];
+      if (queue_step(&library, 1, path) == 0) {
+        Audio *next = audio_open(path, 0, false, &state);
+        if (next) {
+          audio_close(audio);
+          audio = next;
+          state.playing = 1;
+          state.position_us = 0;
+          strcpy(state.track, path);
+        }
+      }
     }
     if (slots[0].revents & POLLIN) {
       int fd = accept4(slots[0].fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
@@ -102,11 +132,60 @@ int serve(int ready) {
       state.error = 0;
       state.message[0] = 0;
       switch (req.cmd) {
+      case QUEUE:
+      case BROWSE: {
+        State page = state;
+        if (library_page(&library, &req, &page) < 0) {
+          page.error = 1;
+          strcpy(page.message, "Invalid search query");
+        }
+        if (send(fd, &page, sizeof(page), MSG_NOSIGNAL) != sizeof(page))
+          goto disconnected;
+        continue;
+      }
+      case ENQUEUE:
+      case REMOVE:
+      case CLEAR:
+        if (queue_modify(&library, &req) < 0) {
+          state.error = 1;
+          strcpy(state.message, "Queue update failed");
+        }
+        break;
+      case SCAN:
+        if (library_scan(&library, req.path, false) < 0) {
+          state.error = 1;
+          strcpy(state.message,
+                 "Cannot scan directory or scan already running");
+        } else
+          state.scanning = 1;
+        break;
+      case PICK:
+      case PREVIOUS:
+      case NEXT:
+        if ((req.cmd == PICK ? library_path(&library, req.number, req.path)
+                             : queue_step(&library, req.cmd == NEXT ? 1 : -1,
+                                          req.path)) < 0) {
+          state.error = 1;
+          strcpy(state.message, "No track at that position");
+          break;
+        }
+        req.cmd = PLAY;
+        [[fallthrough]];
       case PLAY:
       case SEEK:
       case RESUME:
       case PAUSE:
       case TOGGLE: {
+        struct stat st;
+        if (req.cmd == PLAY && stat(req.path, &st) == 0 &&
+            S_ISDIR(st.st_mode)) {
+          if (library_scan(&library, req.path, true) < 0) {
+            state.error = 1;
+            strcpy(state.message, "Cannot start directory scan");
+          } else
+            state.scanning = 1;
+          break;
+        }
         bool paused = req.cmd == PAUSE ||
                       (req.cmd == TOGGLE && state.playing) ||
                       (req.cmd == SEEK && !state.playing);
@@ -116,9 +195,12 @@ int serve(int ready) {
           break;
         }
         if (req.cmd == PLAY || req.cmd == SEEK || !audio) {
-          int64_t start = req.cmd == SEEK ? state.position_us +
-                                                (int64_t)req.number * 1000000
-                                          : 0;
+          int64_t start =
+              req.cmd == SEEK
+                  ? state.position_us + (int64_t)req.number * 1000000
+                  : (req.cmd == PLAY || state.position_us >= state.duration_us
+                         ? 0
+                         : state.position_us);
           if (start < 0)
             start = 0;
           if (req.cmd == SEEK && state.duration_us && start > state.duration_us)
@@ -193,5 +275,6 @@ int serve(int ready) {
     }
   }
   audio_close(audio);
+  library_close(&library, &state);
   return 0;
 }

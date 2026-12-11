@@ -1,6 +1,6 @@
 set -eu
 root=$(mktemp -d)
-export XDG_RUNTIME_DIR=$root XDG_CONFIG_HOME=$root/config
+export XDG_RUNTIME_DIR=$root XDG_CONFIG_HOME=$root/config XDG_DATA_HOME=$root/data
 app=$1
 trap '"$app" daemon stop >/dev/null 2>&1 || true; rm -rf "$root"' EXIT
 "$app" daemon start

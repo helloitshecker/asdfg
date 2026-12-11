@@ -67,9 +67,23 @@ int main(int argc, char **argv) {
   } else if (argc >= 2 && !strcmp(argv[1], "status") &&
              (argc == 2 || (argc == 3 && !strcmp(argv[2], "--json"))))
     json = argc == 3;
-  else if (argc == 3 && !strcmp(argv[1], "play")) {
-    req.cmd = PLAY;
-    if (!realpath(argv[2], req.path)) {
+  else if ((argc == 3 &&
+            (!strcmp(argv[1], "play") || !strcmp(argv[1], "add"))) ||
+           (argc >= 3 && argc <= 4 && !strcmp(argv[1], "library") &&
+            !strcmp(argv[2], "scan"))) {
+    req.cmd = !strcmp(argv[1], "library") ? SCAN
+              : !strcmp(argv[1], "add")   ? ENQUEUE
+                                          : PLAY;
+    const char *path = argv[argc - 1];
+    char music[PATH_MAX];
+    if (req.cmd == SCAN && argc == 3) {
+      const char *home = getenv("HOME");
+      if (!home || snprintf(music, sizeof(music), "%s/Music", home) >=
+                       (int)sizeof(music))
+        goto usage;
+      path = music;
+    }
+    if (!realpath(path, req.path)) {
       perror("Audio path");
       return 1;
     }
@@ -90,7 +104,19 @@ int main(int argc, char **argv) {
     req.cmd = TOGGLE;
   else if (argc == 2 && !strcmp(argv[1], "stop"))
     req.cmd = STOP;
-  else
+  else if (argc == 2 && !strcmp(argv[1], "next"))
+    req.cmd = NEXT;
+  else if (argc == 2 && !strcmp(argv[1], "previous"))
+    req.cmd = PREVIOUS;
+  else if (argc == 2 && !strcmp(argv[1], "queue"))
+    req.cmd = QUEUE;
+  else if (argc == 3 && !strcmp(argv[1], "queue") && !strcmp(argv[2], "clear"))
+    req.cmd = CLEAR;
+  else if ((argc == 2 || argc == 3) && !strcmp(argv[1], "library")) {
+    req.cmd = BROWSE;
+    if (argc == 3)
+      snprintf(req.path, sizeof(req.path), "%s", argv[2]);
+  } else
     goto usage;
   int fd = connect_daemon(start);
   if (fd < 0) {
@@ -105,6 +131,27 @@ int main(int argc, char **argv) {
   if (state.error) {
     fprintf(stderr, "%s\n", state.message);
     return 1;
+  }
+  if (req.cmd == QUEUE || req.cmd == BROWSE) {
+    for (;;) {
+      for (int i = 0; i < state.count; i++) {
+        printf("%lld  ", (long long)state.ids[i]);
+        for (const unsigned char *p = (unsigned char *)state.items[i]; *p; p++)
+          if (*p >= 32 && *p != 127)
+            putchar(*p);
+        putchar('\n');
+      }
+      if (state.count < 8)
+        break;
+      req.number += 8;
+      if (exchange(fd, req, &state) < 0 || state.error)
+        return 1;
+    }
+    return 0;
+  }
+  if (req.cmd == SCAN) {
+    puts("Scan started");
+    return 0;
   }
   return print_state(&state, json);
 usage:

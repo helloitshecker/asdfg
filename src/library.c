@@ -1,0 +1,314 @@
+#include "library.h"
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <libavformat/avformat.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int sql(sqlite3 *db, const char *text) {
+  return sqlite3_exec(db, text, NULL, NULL, NULL) == SQLITE_OK ? 0 : -1;
+}
+static sqlite3_stmt *query(sqlite3 *db, const char *text) {
+  sqlite3_stmt *s = NULL;
+  if (sqlite3_prepare_v2(db, text, -1, &s, NULL) != SQLITE_OK)
+    return NULL;
+  return s;
+}
+static void copy_column(sqlite3_stmt *s, int col, char *out, size_t n) {
+  const unsigned char *v = sqlite3_column_text(s, col);
+  snprintf(out, n, "%s", v ? (const char *)v : "");
+}
+static int mkdirs(char *path) {
+  for (char *p = path + 1;; p++)
+    if (!*p || *p == '/') {
+      char end = *p;
+      *p = 0;
+      int ret = mkdir(path, 0700);
+      *p = end;
+      if (ret < 0 && errno != EEXIST)
+        return -1;
+      if (!end)
+        return 0;
+    }
+}
+int library_open(Library *l, State *s) {
+  const char *base = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
+  char dir[PATH_MAX];
+  if (base && *base != '/')
+    base = NULL;
+  if (!base && (!home || *home != '/'))
+    return -1;
+  if (snprintf(dir, sizeof(dir), "%s/%sasdfg", base ? base : home,
+               base ? "" : ".local/share/") >= (int)sizeof(dir) ||
+      mkdirs(dir) < 0 ||
+      snprintf(l->file, sizeof(l->file), "%s/library.sqlite3", dir) >=
+          (int)sizeof(l->file))
+    return -1;
+  if (sqlite3_open(l->file, &l->db) != SQLITE_OK)
+    return -1;
+  sqlite3_busy_timeout(l->db, 2000);
+  sqlite3_stmt *version = query(l->db, "pragma user_version");
+  bool compatible = sqlite3_step(version) == SQLITE_ROW &&
+                    sqlite3_column_int(version, 0) <= 1;
+  sqlite3_finalize(version);
+  if (!compatible)
+    return -1;
+  if (sql(l->db,
+          "PRAGMA journal_mode=WAL; BEGIN; CREATE TABLE IF NOT EXISTS "
+          "tracks(id INTEGER PRIMARY KEY,path TEXT UNIQUE NOT NULL,title "
+          "TEXT,artist TEXT,album TEXT,mtime INTEGER,size INTEGER);"
+          "CREATE VIRTUAL TABLE IF NOT EXISTS search USING "
+          "fts5(title,artist,album);"
+          "CREATE TRIGGER IF NOT EXISTS ti AFTER INSERT ON tracks BEGIN INSERT "
+          "INTO search(rowid,title,artist,album) "
+          "VALUES(new.id,new.title,new.artist,new.album); END;"
+          "CREATE TRIGGER IF NOT EXISTS tu AFTER UPDATE ON tracks BEGIN DELETE "
+          "FROM search WHERE rowid=old.id; INSERT INTO "
+          "search(rowid,title,artist,album) "
+          "VALUES(new.id,new.title,new.artist,new.album); END;"
+          "CREATE TABLE IF NOT EXISTS queue(id INTEGER PRIMARY KEY,path TEXT "
+          "NOT NULL);"
+          "CREATE TABLE IF NOT EXISTS session(id INTEGER PRIMARY KEY,track "
+          "TEXT,title TEXT,artist TEXT,album TEXT,pos INTEGER,duration "
+          "INTEGER,volume INTEGER,cursor INTEGER);"
+          "PRAGMA user_version=1; COMMIT;") < 0)
+    return -1;
+  sqlite3_stmt *q =
+      query(l->db, "SELECT track,title,artist,album,pos,duration,volume,cursor "
+                   "FROM session WHERE id=1");
+  if (sqlite3_step(q) == SQLITE_ROW) {
+    copy_column(q, 0, s->track, sizeof(s->track));
+    copy_column(q, 1, s->title, sizeof(s->title));
+    copy_column(q, 2, s->artist, sizeof(s->artist));
+    copy_column(q, 3, s->album, sizeof(s->album));
+    s->position_us = sqlite3_column_int64(q, 4);
+    s->duration_us = sqlite3_column_int64(q, 5);
+    s->volume = sqlite3_column_int(q, 6);
+    l->cursor = sqlite3_column_int64(q, 7);
+  }
+  sqlite3_finalize(q);
+  l->notify = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  return l->notify < 0 ? -1 : 0;
+}
+void library_close(Library *l, const State *s) {
+  atomic_store(&l->cancel, true);
+  if (l->scanning)
+    pthread_join(l->worker, NULL);
+  sqlite3_stmt *q =
+      query(l->db, "INSERT OR REPLACE INTO session VALUES(1,?,?,?,?,?,?,?,?)");
+  sqlite3_bind_text(q, 1, s->track, -1, SQLITE_STATIC);
+  sqlite3_bind_text(q, 2, s->title, -1, SQLITE_STATIC);
+  sqlite3_bind_text(q, 3, s->artist, -1, SQLITE_STATIC);
+  sqlite3_bind_text(q, 4, s->album, -1, SQLITE_STATIC);
+  sqlite3_bind_int64(q, 5, s->position_us);
+  sqlite3_bind_int64(q, 6, s->duration_us);
+  sqlite3_bind_int(q, 7, s->volume);
+  sqlite3_bind_int64(q, 8, l->cursor);
+  if (sqlite3_step(q) != SQLITE_DONE)
+    fprintf(stderr, "Session write: %s\n", sqlite3_errmsg(l->db));
+  sqlite3_finalize(q);
+  sqlite3_close(l->db);
+  close(l->notify);
+}
+static bool supported(const char *name) {
+  const char *ext = strrchr(name, '.');
+  if (!ext)
+    return false;
+  const char *types[] = {".mp3",  ".flac", ".ogg", ".opus", ".wav",
+                         ".m4a",  ".mp4",  ".aac", ".alac", ".aif",
+                         ".aiff", ".wv",   ".ape", ".wma"};
+  for (size_t i = 0; i < sizeof(types) / sizeof(*types); i++)
+    if (!strcasecmp(ext, types[i]))
+      return true;
+  return false;
+}
+static const char *tag(AVFormatContext *f, const char *key,
+                       const char *fallback) {
+  AVDictionaryEntry *entry = av_dict_get(f->metadata, key, NULL, 0);
+  return entry ? entry->value : fallback;
+}
+static int index_file(sqlite3 *db, const char *path, const struct stat *st) {
+  int64_t stamp =
+      st->st_mtim.tv_sec * (int64_t)1000000000 + st->st_mtim.tv_nsec;
+  sqlite3_stmt *q =
+      query(db, "SELECT 1 FROM tracks WHERE path=? AND mtime=? AND size=?");
+  sqlite3_bind_text(q, 1, path, -1, SQLITE_STATIC);
+  sqlite3_bind_int64(q, 2, stamp);
+  sqlite3_bind_int64(q, 3, st->st_size);
+  bool same = sqlite3_step(q) == SQLITE_ROW;
+  sqlite3_finalize(q);
+  if (same)
+    return 0;
+  AVFormatContext *f = NULL;
+  AVDictionary *opts = NULL;
+  av_dict_set(&opts, "protocol_whitelist", "file", 0);
+  av_dict_set(&opts, "format_whitelist",
+              "flac,wav,mp3,aac,ogg,aiff,mov,matroska,asf,ape,wv,tta,au,ac3",
+              0);
+  int ret = avformat_open_input(&f, path, NULL, &opts);
+  av_dict_free(&opts);
+  if (ret < 0)
+    return 0;
+  if (av_find_best_stream(f, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0) < 0) {
+    avformat_close_input(&f);
+    return 0;
+  }
+  q = query(db, "INSERT INTO tracks(path,title,artist,album,mtime,size) "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
+                "title=excluded.title,artist=excluded.artist,album=excluded."
+                "album,mtime=excluded.mtime,size=excluded.size");
+  sqlite3_bind_text(q, 1, path, -1, SQLITE_STATIC);
+  sqlite3_bind_text(q, 2, tag(f, "title", strrchr(path, '/') + 1), -1,
+                    SQLITE_STATIC);
+  sqlite3_bind_text(q, 3, tag(f, "artist", ""), -1, SQLITE_STATIC);
+  sqlite3_bind_text(q, 4, tag(f, "album", ""), -1, SQLITE_STATIC);
+  sqlite3_bind_int64(q, 5, stamp);
+  sqlite3_bind_int64(q, 6, st->st_size);
+  ret = sqlite3_step(q);
+  sqlite3_finalize(q);
+  avformat_close_input(&f);
+  return ret == SQLITE_DONE ? 0 : -1;
+}
+static int walk(Library *l, sqlite3 *db, const char *dir, unsigned depth) {
+  if (depth >= 64)
+    return 0;
+  DIR *d = opendir(dir);
+  if (!d)
+    return -1;
+  struct dirent *de;
+  int result = 0;
+  while (!atomic_load(&l->cancel) && (de = readdir(d))) {
+    if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+      continue;
+    char path[PATH_MAX];
+    struct stat st;
+    if (snprintf(path, sizeof(path), "%s/%s", dir, de->d_name) >=
+            (int)sizeof(path) ||
+        lstat(path, &st) < 0)
+      continue;
+    if (S_ISDIR(st.st_mode)) {
+      if (walk(l, db, path, depth + 1) < 0)
+        result = -1;
+    } else if (S_ISREG(st.st_mode) && supported(path) &&
+               index_file(db, path, &st) < 0)
+      result = -1;
+  }
+  closedir(d);
+  return result;
+}
+static void *scan_thread(void *data) {
+  Library *l = data;
+  sqlite3 *db = NULL;
+  int result = -1;
+  if (sqlite3_open(l->file, &db) == SQLITE_OK) {
+    sqlite3_busy_timeout(db, 2000);
+    result = walk(l, db, l->root, 0);
+  }
+  sqlite3_close(db);
+  eventfd_write(l->notify, result == 0 ? 1 : 2);
+  return NULL;
+}
+int library_scan(Library *l, const char *dir, bool autoplay) {
+  struct stat st;
+  if (l->scanning || *dir != '/' || stat(dir, &st) < 0 || !S_ISDIR(st.st_mode))
+    return -1;
+  strcpy(l->root, dir);
+  l->autoplay = autoplay;
+  if (pthread_create(&l->worker, NULL, scan_thread, l) != 0)
+    return -1;
+  l->scanning = true;
+  return 0;
+}
+int library_finish(Library *l) {
+  eventfd_t value;
+  if (eventfd_read(l->notify, &value) < 0)
+    return 0;
+  pthread_join(l->worker, NULL);
+  l->scanning = false;
+  if (value != 1)
+    return -1;
+  if (!l->autoplay)
+    return 0;
+  if (sql(l->db, "BEGIN IMMEDIATE; DELETE FROM queue") < 0)
+    return -1;
+  sqlite3_stmt *q =
+      query(l->db,
+            "INSERT INTO queue(path) SELECT path FROM tracks WHERE "
+            "substr(path,1,length(?1)+1)=?1||'/' ORDER BY path COLLATE NOCASE");
+  sqlite3_bind_text(q, 1, l->root, -1, SQLITE_STATIC);
+  bool ok = sqlite3_step(q) == SQLITE_DONE && sqlite3_changes(l->db) > 0;
+  sqlite3_finalize(q);
+  if (!ok || sql(l->db, "COMMIT") < 0) {
+    sql(l->db, "ROLLBACK");
+    return -1;
+  }
+  l->cursor = 0;
+  return 1;
+}
+int library_page(Library *l, const Request *r, State *s) {
+  const char *stmt =
+      r->cmd == QUEUE
+          ? "SELECT q.id,coalesce(t.title,q.path) FROM queue q LEFT JOIN "
+            "tracks t ON t.path=q.path ORDER BY q.id LIMIT 8 OFFSET ?1"
+      : r->path[0] ? "SELECT t.id,t.title FROM tracks t JOIN search ON "
+                     "search.rowid=t.id WHERE search MATCH ?2 ORDER BY rank "
+                     "LIMIT 8 OFFSET ?1"
+                   : "SELECT id,title FROM tracks ORDER BY album COLLATE "
+                     "NOCASE,title COLLATE NOCASE LIMIT 8 OFFSET ?1";
+  sqlite3_stmt *q = query(l->db, stmt);
+  sqlite3_bind_int(q, 1, r->number);
+  if (r->path[0])
+    sqlite3_bind_text(q, 2, r->path, -1, SQLITE_STATIC);
+  s->count = 0;
+  int ret;
+  while ((ret = sqlite3_step(q)) == SQLITE_ROW && s->count < 8) {
+    int i = s->count++;
+    s->ids[i] = sqlite3_column_int64(q, 0);
+    copy_column(q, 1, s->items[i], sizeof(s->items[i]));
+  }
+  sqlite3_finalize(q);
+  return ret == SQLITE_DONE ? 0 : -1;
+}
+int library_path(Library *l, int id, char *path) {
+  sqlite3_stmt *q = query(l->db, "SELECT path FROM tracks WHERE id=?");
+  sqlite3_bind_int(q, 1, id);
+  bool ok = sqlite3_step(q) == SQLITE_ROW;
+  if (ok)
+    copy_column(q, 0, path, PATH_MAX);
+  sqlite3_finalize(q);
+  return ok ? 0 : -1;
+}
+int queue_step(Library *l, int dir, char *path) {
+  sqlite3_stmt *q = query(
+      l->db,
+      dir > 0
+          ? "SELECT id,path FROM queue WHERE id>? ORDER BY id LIMIT 1"
+          : "SELECT id,path FROM queue WHERE id<? ORDER BY id DESC LIMIT 1");
+  sqlite3_bind_int64(q, 1, l->cursor);
+  bool ok = sqlite3_step(q) == SQLITE_ROW;
+  if (ok) {
+    l->cursor = sqlite3_column_int64(q, 0);
+    copy_column(q, 1, path, PATH_MAX);
+  }
+  sqlite3_finalize(q);
+  return ok ? 0 : -1;
+}
+int queue_modify(Library *l, const Request *r) {
+  if (r->cmd == CLEAR)
+    return sql(l->db, "DELETE FROM queue");
+  sqlite3_stmt *q =
+      query(l->db, r->cmd == REMOVE ? "DELETE FROM queue WHERE id=?"
+                                    : "INSERT INTO queue(path) VALUES(?)");
+  if (r->cmd == REMOVE)
+    sqlite3_bind_int(q, 1, r->number);
+  else
+    sqlite3_bind_text(q, 1, r->path, -1, SQLITE_STATIC);
+  bool ok = sqlite3_step(q) == SQLITE_DONE && sqlite3_changes(l->db) > 0;
+  sqlite3_finalize(q);
+  return ok ? 0 : -1;
+}

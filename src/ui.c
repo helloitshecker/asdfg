@@ -37,7 +37,8 @@ static void label(struct ncplane *p, int y, int x, int width, const char *s,
     used += cells;
   }
 }
-static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v) {
+static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
+                 const State *page, int selected, int view) {
   struct ncplane *p = notcurses_stdplane(nc);
   int rows = ncplane_dim_y(p), cols = ncplane_dim_x(p);
   int x = cols >= 60 ? 4 : 1, w = cols - 2 * x;
@@ -46,20 +47,41 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v) {
   ncplane_erase(p);
   if (w <= 0)
     return;
-  sleeve_layout(v, nc, s, help);
+  sleeve_layout(v, nc, s, help || view);
   unsigned accent = v->accent ? v->accent : 0xc5abfc;
-  uint64_t corners[4]={0};
-  unsigned tones[]={((accent>>2)&0x3f3f3f),0x191823,0x14121b,0x19151d};
-  for(int i=0;i<4;i++) ncchannels_set_bg_rgb(&corners[i],tones[i]);
-  ncplane_gradient(p,0,0,rows,cols," ",0,corners[0],corners[1],corners[2],corners[3]);
-  label(p, 1, x, w, help ? "REFERENCE" : "NOW PLAYING", accent, true);
+  uint64_t corners[4] = {0};
+  unsigned tones[] = {((accent >> 2) & 0x3f3f3f), 0x191823, 0x14121b, 0x19151d};
+  for (int i = 0; i < 4; i++)
+    ncchannels_set_bg_rgb(&corners[i], tones[i]);
+  ncplane_gradient(p, 0, 0, rows, cols, " ", 0, corners[0], corners[1],
+                   corners[2], corners[3]);
+  label(p, 1, x, w,
+        help             ? "REFERENCE"
+        : view == BROWSE ? "COLLECTION"
+        : view == QUEUE  ? "UP NEXT"
+                         : "NOW PLAYING",
+        accent, true);
   if (help) {
-    const char *keys[] = {"Space      Play / pause",
-                          "←  →       Seek five seconds",
-                          "+  −       Adjust volume", "?          Shortcuts",
-                          "Q          Close interface"};
+    const char *keys[] = {
+        "Space      Play / pause",       "←  →       Seek five seconds",
+        "+  −       Adjust volume",      "?          Shortcuts",
+        "B / U      Collection / queue", "N / P      Next / previous",
+        "Q          Close interface"};
     for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++)
       label(p, 4 + (int)i * 2, x, w, keys[i], 0xece4fb, false);
+  } else if (view) {
+    if (!page->count)
+      label(p, 4, x, w,
+            view == QUEUE ? "The queue is empty."
+                          : "Scan a music directory to fill your collection.",
+            0xc4bcca, false);
+    for (int i = 0; i < page->count; i++) {
+      int y = 3 + i * (rows >= 23 ? 2 : 1);
+      if (i == selected)
+        label(p, y, x, 2, "▌", accent, true);
+      label(p, y, x + 3, w - 3, page->items[i],
+            i == selected ? 0xfff8ff : 0xa79eaf, i == selected);
+    }
   } else {
     const char *file = strrchr(s->track, '/');
     int y = rows > 11 ? rows / 2 - 1 : 2;
@@ -110,12 +132,14 @@ int interface_run(int fd) {
   }
   bool help = false, quit = false, dirty = true;
   Sleeve sleeve = {0};
+  State page = {0};
+  int view = 0, selected = 0, offset = 0;
   int result = 0;
   struct pollfd fds[] = {{fd, POLLIN, 0},
                          {notcurses_inputready_fd(nc), POLLIN, 0}};
   while (!quit) {
     if (dirty) {
-      draw(nc, &s, help, &sleeve);
+      draw(nc, &s, help, &sleeve, &page, selected, view);
       dirty = false;
     }
     if (poll(fds, 2, -1) < 0) {
@@ -125,11 +149,14 @@ int interface_run(int fd) {
       break;
     }
     if (fds[0].revents) {
+      int scanning = s.scanning;
       if (recv(fd, &s, sizeof(s), MSG_TRUNC) != sizeof(s)) {
         result = 1;
         break;
       }
       dirty = true;
+      if (view && scanning != s.scanning)
+        exchange(controls, (Request){.cmd = view, .number = offset}, &page);
     }
     if (fds[1].revents) {
       ncinput input;
@@ -151,7 +178,68 @@ int interface_run(int fd) {
           help = !help;
           break;
         case NCKEY_ESC:
+          if (help)
+            help = false;
+          else
+            view = 0;
+          break;
+        case 'b':
+        case 'B':
+        case 'u':
+        case 'U':
+          view = (key == 'b' || key == 'B') ? BROWSE : QUEUE;
           help = false;
+          offset = selected = 0;
+          if (exchange(controls, (Request){.cmd = view}, &page) < 0)
+            quit = true;
+          break;
+        case NCKEY_UP:
+        case NCKEY_DOWN:
+          if (!view)
+            continue;
+          if (key == NCKEY_UP && selected > 0)
+            --selected;
+          else if (key == NCKEY_DOWN && selected + 1 < page.count)
+            ++selected;
+          else {
+            int next = offset + (key == NCKEY_UP ? -8 : 8);
+            State candidate;
+            if (next >= 0 &&
+                exchange(controls, (Request){.cmd = view, .number = next},
+                         &candidate) == 0 &&
+                candidate.count) {
+              offset = next;
+              page = candidate;
+              selected = key == NCKEY_UP ? page.count - 1 : 0;
+            }
+          }
+          break;
+        case NCKEY_ENTER:
+        case '\n':
+          if (view != BROWSE || !page.count)
+            continue;
+          cmd.cmd = PICK;
+          cmd.number = (int)page.ids[selected];
+          view = 0;
+          break;
+        case 'd':
+          if (view != QUEUE || !page.count)
+            continue;
+          if (exchange(
+                  controls,
+                  (Request){.cmd = REMOVE, .number = (int)page.ids[selected]},
+                  &s) < 0)
+            quit = true;
+          selected = 0;
+          exchange(controls, (Request){.cmd = view, .number = offset}, &page);
+          break;
+        case 'n':
+        case 'N':
+          cmd.cmd = NEXT;
+          break;
+        case 'p':
+        case 'P':
+          cmd.cmd = PREVIOUS;
           break;
         case NCKEY_RESIZE:
           notcurses_refresh(nc, NULL, NULL);

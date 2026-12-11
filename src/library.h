@@ -1,0 +1,22 @@
+#pragma once
+#include "player.h"
+#include <pthread.h>
+#include <sqlite3.h>
+#include <stdatomic.h>
+typedef struct {
+  sqlite3 *db;
+  char file[PATH_MAX], root[PATH_MAX];
+  pthread_t worker;
+  atomic_bool cancel;
+  bool scanning, autoplay;
+  int notify;
+  int64_t cursor;
+} Library;
+int library_open(Library *l, State *s);
+void library_close(Library *l, const State *s);
+int library_scan(Library *l, const char *dir, bool autoplay);
+int library_finish(Library *l);
+int library_page(Library *l, const Request *r, State *s);
+int library_path(Library *l, int id, char *path);
+int queue_step(Library *l, int dir, char *path);
+int queue_modify(Library *l, const Request *req);
