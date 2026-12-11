@@ -1,3 +1,4 @@
+#include "editor.h"
 #include "player.h"
 #include "visual.h"
 #include <errno.h>
@@ -225,6 +226,11 @@ int interface_run(int fd) {
           continue;
         Request cmd = {0};
         switch (key) {
+        case 'i':
+        case 'I':
+          sleeve_destroy(&sleeve);
+          editor_run(nc, fd, controls, &s);
+          break;
         case 's':
         case 'S':
           view = BACKGROUND;

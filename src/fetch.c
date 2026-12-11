@@ -77,7 +77,9 @@ static void *retrieve(void *data) {
     Lyrics *d = NULL;
     const char *source = "Local lyrics";
     if (*request.track) {
-      d = sidecar(request.track, ".lrc");
+      d = sidecar(request.track, ".edited.lrc");
+      if (!d)
+        d = sidecar(request.track, ".lrc");
       if (!d)
         d = sidecar(request.track, ".txt");
       if (!d) {
