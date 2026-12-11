@@ -45,7 +45,12 @@ enum command {
   FAVORITE,
   FAVOURITES,
   RECENT,
-  QUEUE_MOVE
+  QUEUE_MOVE,
+  PLAYLISTS,
+  PLAYLIST_TRACKS,
+  PLAYLIST_CREATE,
+  PLAYLIST_ADD,
+  PLAYLIST_PLAY
 };
 typedef struct {
   uint32_t version, id, cmd;

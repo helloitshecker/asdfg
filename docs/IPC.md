@@ -48,6 +48,8 @@ shipped in one binary. Any future incompatible change must bump `version`.
 | `BROWSE` | query | FTS page |
 | `ALBUMS`, `ALBUM_TRACKS`, `DETAIL` | offset / album id / track id | Artwork-first browsing |
 | `FAVORITES`, `RECENT`, `FAVORITE` | — | Favourites and history |
+| `PLAYLISTS`, `PLAYLIST_TRACKS` | offset / id | Saved playlists |
+| `PLAYLIST_CREATE`, `PLAYLIST_ADD`, `PLAYLIST_PLAY` | name | Create, add current track, queue and play |
 | `FETCH` | — | Re-run lyrics retrieval |
 | `EQ`, `EQ_IMPORT`, `EQ_BYPASS`, `EQ_FLAT` | band/gain, preset path | Equalizer |
 | `SHUFFLE`, `REPEAT` | mode | Transport modes |

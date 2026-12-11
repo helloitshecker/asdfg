@@ -64,10 +64,13 @@ fallback; screenshot-verified Kitty rendering.
 Complete: multiple scan roots (one scan at a time, any directory), recursive
 walk with depth limit, incremental skip by mtime+size, FFmpeg metadata
 extraction, album/artist grouping, FTS5 search, album grid, tracklist, favourites,
-recently played, play counts, duplicates in the queue, persistent paused
-session, additive schema migration, cancellation flag on shutdown.
-Missing: inotify monitoring, user playlists, genre/folder views, most-played
-view, duplicate detection UI, disconnected-storage reminders, progress
+recently played, play counts, user playlists (create/add/play), duplicates in the
+queue, persistent paused session, recursive inotify watches with 500 ms
+debounce, overflow-triggered full rescan, stale-row pruning (guarded against
+empty/unmounted roots), additive schema migration, cancellation flag on
+shutdown.
+Missing: genre/folder views, most-played view, playlist rename/remove and
+reordering, duplicate detection UI, disconnected-storage reminders, progress
 percentages during a scan. `library scan` waits and reports completion via CLI.
 
 ### Lyrics — partial
@@ -98,17 +101,18 @@ stereo channel display, sensitivity control.
 
 Complete: MPRIS play/pause/stop/next/previous/seek/set-position/volume/shuffle/
 repeat/metadata/position/status; verified over `busctl` in a private session bus;
-background playback; session persistence; favourites; CLI control; command
-palette for view navigation; queue reordering; mouse seeking.
+background playback; session persistence; favourites; playlists; CLI control;
+command palette for view navigation; queue reordering; mouse seeking.
 Missing: MPRIS album artwork, configurable keybindings, Vim navigation mode,
-user playlists, an explicit daemon autostart unit (the app starts it on demand).
+playlist management beyond create/add/play, an explicit daemon autostart unit
+(the app starts it on demand).
 
 ### Packaging and polish — partial
 
-Complete: install target, README and subsystem documentation, accessible
+Complete: install target, man page, README and subsystem documentation, accessible
 contrast choices, reduced motion, control-character filtering, bounded input,
 sanitizer configuration, honest limitations.
-Missing: man page, desktop file, distribution packaging, hardware performance
+Missing: desktop file, distribution packaging, hardware performance
 profiling, loopback audio latency measurement, validation in terminals other
 than Kitty, accessibility audit beyond contrast/reduced motion.
 
@@ -128,6 +132,6 @@ than Kitty, accessibility audit beyond contrast/reduced motion.
 
 1. Gapless/crossfade with a preloaded decoder and output-clock handoff.
 2. inotify watcher with recursive watch maintenance and overflow recovery.
-3. Saved playlists and a settings UI for keybindings/provider choice.
+3. Playlist rename/delete/reorder and a settings UI for keybindings/provider choice.
 4. Smooth lyric scroll and click-to-seek with a translation lane.
 5. Device-loss recovery and a loopback latency validation harness.

@@ -132,7 +132,22 @@ int main(int argc, char **argv) {
     req.cmd = NEXT;
   else if (argc == 2 && !strcmp(argv[1], "previous"))
     req.cmd = PREVIOUS;
-  else if (argc == 2 && !strcmp(argv[1], "queue"))
+  else if (argc == 3 && !strcmp(argv[1], "playlist") &&
+           !strcmp(argv[2], "list"))
+    req.cmd = PLAYLISTS;
+  else if (argc == 4 && !strcmp(argv[1], "playlist") &&
+           !strcmp(argv[2], "create")) {
+    req.cmd = PLAYLIST_CREATE;
+    snprintf(req.path, sizeof(req.path), "%s", argv[3]);
+  } else if (argc == 4 && !strcmp(argv[1], "playlist") &&
+             !strcmp(argv[2], "add")) {
+    req.cmd = PLAYLIST_ADD;
+    snprintf(req.path, sizeof(req.path), "%s", argv[3]);
+  } else if (argc == 4 && !strcmp(argv[1], "playlist") &&
+             !strcmp(argv[2], "play")) {
+    req.cmd = PLAYLIST_PLAY;
+    snprintf(req.path, sizeof(req.path), "%s", argv[3]);
+  } else if (argc == 2 && !strcmp(argv[1], "queue"))
     req.cmd = QUEUE;
   else if (argc == 2 && !strcmp(argv[1], "favourite"))
     req.cmd = FAVORITE;
@@ -183,7 +198,8 @@ int main(int argc, char **argv) {
     }
   }
   if (req.cmd == QUEUE || req.cmd == BROWSE || req.cmd == ALBUMS ||
-      req.cmd == FAVOURITES || req.cmd == RECENT) {
+      req.cmd == FAVOURITES || req.cmd == RECENT || req.cmd == PLAYLISTS ||
+      req.cmd == PLAYLIST_TRACKS) {
     for (;;) {
       for (int i = 0; i < state.count; i++) {
         printf("%lld  ", (long long)state.ids[i]);
@@ -198,6 +214,14 @@ int main(int argc, char **argv) {
       if (exchange(fd, req, &state) < 0 || state.error)
         return 1;
     }
+    return 0;
+  }
+  if (req.cmd == PLAYLIST_CREATE) {
+    puts("Playlist created");
+    return 0;
+  }
+  if (req.cmd == PLAYLIST_ADD) {
+    puts("Added to playlist");
     return 0;
   }
   if (req.cmd == SCAN) {

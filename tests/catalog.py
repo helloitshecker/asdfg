@@ -61,6 +61,8 @@ with tempfile.TemporaryDirectory() as temp:
         run("daemon", "stop")
         assert json.loads(run("status", "--json"))["volume"] == 37
         assert run("queue").count("Silver Lake.wav") == 2
+        run("playlist", "create", "Test Set")
+        assert "Test Set" in run("playlist", "list")
         run("queue", "clear")
         assert not run("queue")
         run("library", "scan", str(music))
@@ -68,5 +70,6 @@ with tempfile.TemporaryDirectory() as temp:
         with sqlite3.connect(root / "asdfg/library.sqlite3") as db:
             assert db.execute("SELECT count(*) FROM tracks").fetchone() == (2,)
             assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+            assert db.execute("SELECT count(*) FROM playlists").fetchone() == (1,)
     finally:
         subprocess.run([binary, "daemon", "stop"], env=env, capture_output=True)

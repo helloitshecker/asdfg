@@ -85,6 +85,7 @@ asdfg library scan [DIRECTORY]
 asdfg library [QUERY]
 asdfg favourites | recent | favourite
 asdfg add PATH
+asdfg playlist list | create NAME | add NAME | play NAME
 asdfg lyrics fetch
 asdfg eq import PRESET.txt | eq flat | eq bypass
 asdfg device default|NODE
@@ -132,17 +133,18 @@ libraries; float stereo conversion; a bounded single-producer/single-consumer
 ring buffer; native
 PipeWire output with pause via stream deactivation; output-latency-compensated
 playback position; playback queue and session restore; SQLite FTS5 search;
-album grouping and artwork; favourites and play history; enhanced LRC, TTML and
-plain lyrics; Word-level highlighting when genuine word timings exist; local
+album grouping and artwork; recursive inotify rescans with stale-row pruning;
+favourites, play history and user playlists; enhanced LRC, TTML and plain
+lyrics; Word-level highlighting when genuine word timings exist; local
 sidecars and embedded lyrics; asynchronous retrieval from LRCLIB, public Better
 Lyrics cache entries and Unison with required attribution; a 16-filter
 parametric EQ with AutoEQ import and measured response; ReplayGain volume
 filtering; an FFT spectrum from the actual output buffer; MPRIS; and the lyrics
 editor.
 
-Not implemented or not verified: gapless transitions and crossfade; an inotify
-watcher (scan or `play` a folder to index); user-created playlists; configurable
-keybindings and Vim navigation modes; MPRIS album-art export; device hotplug
+Not implemented or not verified: gapless transitions and crossfade;
+configurable keybindings and Vim navigation modes; genre/folder/most-played
+views; MPRIS album-art export; device hotplug
 recovery beyond stream errors; bit-perfect output (the app never claims it);
 ETag revalidation for Unison caches; and provider integrations that lack a
 lawful public interface (see `docs/LYRICS.md`). Gapless/crossfade and inotify

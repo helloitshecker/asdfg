@@ -57,7 +57,7 @@ typedef struct {
   int rows, cols, control;
   Images *images;
   Transition theme;
-  char album[32], search[256];
+  char album[32], search[256], playlist[32], playlist_name[129];
 } Collection;
 static void gallery_clear(Collection *c) {
   for (int i = 0; i < 4; i++)
@@ -118,12 +118,15 @@ static void gallery(struct notcurses *nc, Collection *c, const State *page,
 }
 static bool is_page(int view) {
   return view == QUEUE || view == BROWSE || view == ALBUMS ||
-         view == ALBUM_TRACKS || view == FAVOURITES || view == RECENT;
+         view == ALBUM_TRACKS || view == FAVOURITES || view == RECENT ||
+         view == PLAYLISTS || view == PLAYLIST_TRACKS;
 }
 static int page_request(Collection *c, int view, int offset, State *page) {
   Request r = {.cmd = view, .number = offset};
   if (view == ALBUM_TRACKS)
     strcpy(r.path, c->album);
+  if (view == PLAYLIST_TRACKS)
+    strcpy(r.path, c->playlist);
   if (view == BROWSE)
     strcpy(r.path, c->search);
   return exchange(c->control, r, page);
@@ -307,7 +310,7 @@ typedef struct {
   char text[PATH_MAX], notice[192];
   struct ncplane *plane;
 } Prompt;
-enum { FILE_PROMPT = 1, SEARCH_PROMPT, COMMAND_PROMPT };
+enum { FILE_PROMPT = 1, SEARCH_PROMPT, COMMAND_PROMPT, PLAYLIST_PROMPT };
 static void prompt_draw(Prompt *p, struct notcurses *nc) {
   if (p->plane) {
     ncplane_destroy(p->plane);
@@ -437,6 +440,11 @@ int interface_run(int fd) {
               snprintf(collection.search, sizeof(collection.search), "%.*s",
                        255, prompt.text);
               break;
+            case PLAYLIST_PROMPT:
+              cmd.cmd = PLAYLIST_CREATE;
+              snprintf(cmd.path, sizeof(cmd.path), "%.*s", 128, prompt.text);
+              view = PLAYLISTS;
+              break;
             case COMMAND_PROMPT: {
               const char *names[] = {"albums", "tracks",    "queue",
                                      "lyrics", "equalizer", "settings"};
@@ -484,6 +492,31 @@ int interface_run(int fd) {
         if (key == NCKEY_SCROLL_DOWN)
           key = NCKEY_DOWN;
         switch (key) {
+        case 'g':
+        case 'G':
+          view = PLAYLISTS;
+          help = false;
+          offset = selected = 0;
+          if (page_request(&collection, view, 0, &page) < 0)
+            quit = true;
+          break;
+        case 'c':
+          if (view != PLAYLISTS)
+            continue;
+          prompt.mode = PLAYLIST_PROMPT;
+          prompt.text[0] = 0;
+          break;
+        case 'a':
+          if (view == PLAYLISTS && page.count) {
+            cmd.cmd = PLAYLIST_ADD;
+            snprintf(cmd.path, sizeof(cmd.path), "%s", page.items[selected]);
+          } else if (view == PLAYLIST_TRACKS && collection.playlist_name[0]) {
+            cmd.cmd = PLAYLIST_PLAY;
+            snprintf(cmd.path, sizeof(cmd.path), "%s",
+                     collection.playlist_name);
+          } else
+            continue;
+          break;
         case 'f':
           if (view)
             continue;
@@ -567,7 +600,7 @@ int interface_run(int fd) {
         case NCKEY_ESC:
           if (help)
             help = false;
-          else if (view == ALBUM_TRACKS) {
+          else if (view == ALBUM_TRACKS || view == PLAYLIST_TRACKS) {
             view = ALBUMS;
             selected = offset = 0;
             page_request(&collection, view, offset, &page);
@@ -677,6 +710,16 @@ int interface_run(int fd) {
             }
             break;
           }
+          if (view == PLAYLISTS && page.count) {
+            snprintf(collection.playlist, sizeof(collection.playlist), "%lld",
+                     (long long)page.ids[selected]);
+            snprintf(collection.playlist_name, sizeof(collection.playlist_name),
+                     "%.128s", page.items[selected]);
+            view = PLAYLIST_TRACKS;
+            selected = offset = 0;
+            page_request(&collection, view, offset, &page);
+            break;
+          }
           if (view == ALBUMS && page.count) {
             snprintf(collection.album, sizeof(collection.album), "%lld",
                      (long long)page.ids[selected]);
@@ -685,7 +728,9 @@ int interface_run(int fd) {
             page_request(&collection, view, offset, &page);
             break;
           }
-          if ((view != BROWSE && view != ALBUM_TRACKS) || !page.count)
+          if ((view != BROWSE && view != ALBUM_TRACKS &&
+               view != PLAYLIST_TRACKS) ||
+              !page.count)
             continue;
           cmd.cmd = PICK;
           cmd.number = (int)page.ids[selected];

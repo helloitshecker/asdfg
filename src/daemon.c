@@ -187,6 +187,18 @@ int serve(int ready) {
         } else
           state.background = !!req.number;
         break;
+      case PLAYLIST_CREATE:
+        if (playlist_create(&library, req.path, &state) < 0) {
+          state.error = 1;
+          strcpy(state.message, "Playlist name is invalid or already used");
+        }
+        break;
+      case PLAYLIST_ADD:
+        if (playlist_add(&library, req.path, &state) < 0) {
+          state.error = 1;
+          strcpy(state.message, "Could not add the current track");
+        }
+        break;
       case FAVORITE:
         if (!state.track[0] ||
             library_favourite(&library, state.track, &state) < 0) {
@@ -265,6 +277,8 @@ int serve(int ready) {
       case ALBUM_TRACKS:
       case FAVOURITES:
       case RECENT:
+      case PLAYLISTS:
+      case PLAYLIST_TRACKS:
       case BROWSE: {
         State page = state;
         if (library_page(&library, &req, &page) < 0) {
@@ -291,6 +305,14 @@ int serve(int ready) {
         } else
           state.scanning = 1;
         break;
+      case PLAYLIST_PLAY:
+        if (playlist_queue(&library, req.path, &state) < 0) {
+          state.error = 1;
+          strcpy(state.message, "Playlist is empty or does not exist");
+          break;
+        }
+        snprintf(req.path, sizeof(req.path), "%s", state.track);
+        [[fallthrough]];
       case PICK:
       case PREVIOUS:
       case NEXT:

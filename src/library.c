@@ -83,6 +83,11 @@ int library_open(Library *l, State *s) {
           "CREATE TABLE IF NOT EXISTS equalizer(slot INTEGER PRIMARY KEY,hz "
           "REAL,gain REAL,q REAL,type INTEGER,preamp REAL,bypass INTEGER);"
           "CREATE TABLE IF NOT EXISTS roots(path TEXT PRIMARY KEY);"
+          "CREATE TABLE IF NOT EXISTS playlists(id INTEGER PRIMARY KEY,name "
+          "TEXT UNIQUE NOT NULL);"
+          "CREATE TABLE IF NOT EXISTS playlist_tracks(playlist INTEGER NOT "
+          "NULL,track INTEGER NOT NULL,position INTEGER NOT NULL DEFAULT 0,"
+          "PRIMARY KEY(playlist,track));"
           "CREATE TABLE IF NOT EXISTS preferences(id INTEGER PRIMARY "
           "KEY,shuffle INTEGER,repeat INTEGER,device TEXT,replaygain "
           "INTEGER,resampler INTEGER,reduced INTEGER,visualize "
@@ -318,7 +323,12 @@ static void *scan_thread(void *data) {
     for (int i = 0; i < l->scan_root_count && result == 0; i++) {
       sqlite3_exec(db, "DELETE FROM seen", NULL, NULL, NULL);
       result = walk(l, db, l->scan_roots[i], 0);
-      if (result == 0) {
+      sqlite3_stmt *count = query(db, "SELECT count(*) FROM seen");
+      sqlite3_int64 seen_count = count && sqlite3_step(count) == SQLITE_ROW
+                                     ? sqlite3_column_int64(count, 0)
+                                     : 0;
+      sqlite3_finalize(count);
+      if (result == 0 && seen_count > 0) {
         sqlite3_stmt *prune = query(
             db, "DELETE FROM tracks WHERE substr(path,1,length(?1)+1)=?1||'/' "
                 "AND path NOT IN (SELECT path FROM seen)");
@@ -430,6 +440,13 @@ int library_page(Library *l, const Request *r, State *s) {
           ? "SELECT id,title FROM tracks WHERE (album,artist)=(SELECT "
             "album,artist FROM tracks WHERE id=?2) ORDER BY path LIMIT 8 "
             "OFFSET ?1"
+      : r->cmd == PLAYLISTS
+          ? "SELECT id,name FROM playlists ORDER BY name COLLATE NOCASE LIMIT "
+            "8 OFFSET ?1"
+      : r->cmd == PLAYLIST_TRACKS
+          ? "SELECT t.id,t.title FROM playlist_tracks p JOIN tracks t ON "
+            "t.id=p.track WHERE p.playlist=CAST(?2 AS INTEGER) ORDER BY "
+            "p.position,p.track LIMIT 8 OFFSET ?1"
       : r->cmd == FAVOURITES
           ? "SELECT id,title FROM tracks WHERE favourite=1 ORDER BY title "
             "COLLATE NOCASE LIMIT 8 OFFSET ?1"
@@ -578,4 +595,98 @@ int queue_move(Library *l, int dir) {
   if (ok)
     l->cursor = target;
   return ok ? 0 : -1;
+}
+
+static int playlist_id(Library *l, const char *name, int64_t *id) {
+  sqlite3_stmt *q = query(l->db, "SELECT id FROM playlists WHERE name=?");
+  sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+  bool found = q && sqlite3_step(q) == SQLITE_ROW;
+  if (found)
+    *id = sqlite3_column_int64(q, 0);
+  sqlite3_finalize(q);
+  return found ? 0 : -1;
+}
+int playlist_create(Library *l, const char *name, State *s) {
+  size_t length = strnlen(name, 129);
+  if (!length || length > 128)
+    return -1;
+  for (const unsigned char *p = (const unsigned char *)name; *p; p++)
+    if (*p < 32 || *p == 127)
+      return -1;
+  sqlite3_stmt *q = query(l->db, "INSERT INTO playlists(name) VALUES(?)");
+  if (!q)
+    return -1;
+  sqlite3_bind_text(q, 1, name, -1, SQLITE_STATIC);
+  bool ok = sqlite3_step(q) == SQLITE_DONE;
+  sqlite3_finalize(q);
+  if (!ok)
+    return -1;
+  s->error = 0;
+  return 0;
+}
+int playlist_add(Library *l, const char *name, const State *s) {
+  int64_t list, track;
+  if (playlist_id(l, name, &list) < 0 || !s->track[0])
+    return -1;
+  sqlite3_stmt *q = query(l->db, "SELECT id FROM tracks WHERE path=?");
+  sqlite3_bind_text(q, 1, s->track, -1, SQLITE_STATIC);
+  bool found = q && sqlite3_step(q) == SQLITE_ROW;
+  if (found)
+    track = sqlite3_column_int64(q, 0);
+  sqlite3_finalize(q);
+  if (!found) {
+    q = query(l->db, "INSERT INTO tracks(path,title,artist,album) "
+                     "VALUES(?,?,?,?)");
+    if (!q)
+      return -1;
+    sqlite3_bind_text(q, 1, s->track, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 2, s->title, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, s->artist, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 4, s->album, -1, SQLITE_STATIC);
+    bool inserted = sqlite3_step(q) == SQLITE_DONE;
+    sqlite3_finalize(q);
+    if (!inserted)
+      return -1;
+    track = sqlite3_last_insert_rowid(l->db);
+  }
+  q = query(l->db, "INSERT OR IGNORE INTO playlist_tracks(playlist,track,"
+                   "position) SELECT ?1,?2,coalesce(max(position),0)+1 FROM "
+                   "playlist_tracks WHERE playlist=?1");
+  sqlite3_bind_int64(q, 1, list);
+  sqlite3_bind_int64(q, 2, track);
+  bool ok = q && sqlite3_step(q) == SQLITE_DONE;
+  sqlite3_finalize(q);
+  return ok ? 0 : -1;
+}
+int playlist_queue(Library *l, const char *name, State *s) {
+  int64_t list;
+  if (playlist_id(l, name, &list) < 0)
+    return -1;
+  sqlite3_stmt *q = query(l->db, "SELECT count(*) FROM playlist_tracks WHERE "
+                                 "playlist=?");
+  sqlite3_bind_int64(q, 1, list);
+  bool empty =
+      !q || sqlite3_step(q) != SQLITE_ROW || sqlite3_column_int(q, 0) == 0;
+  sqlite3_finalize(q);
+  if (empty)
+    return -1;
+  if (sql(l->db, "BEGIN IMMEDIATE") < 0)
+    return -1;
+  sqlite3_exec(l->db, "DELETE FROM queue", NULL, NULL, NULL);
+  q = query(l->db, "INSERT INTO queue(path) SELECT t.path FROM "
+                   "playlist_tracks p JOIN tracks t ON t.id=p.track WHERE "
+                   "p.playlist=? ORDER BY p.position,p.track");
+  sqlite3_bind_int64(q, 1, list);
+  bool ok = q && sqlite3_step(q) == SQLITE_DONE;
+  sqlite3_finalize(q);
+  l->cursor = 0;
+  q = query(l->db, "SELECT min(id) FROM queue");
+  if (q && sqlite3_step(q) == SQLITE_ROW)
+    l->cursor = sqlite3_column_int64(q, 0);
+  sqlite3_finalize(q);
+  if (sql(l->db, ok ? "COMMIT" : "ROLLBACK") < 0)
+    return -1;
+  if (!ok)
+    return -1;
+  return queue_step(l, 1, s->track);
 }
