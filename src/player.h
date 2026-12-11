@@ -1,0 +1,36 @@
+#pragma once
+#include <limits.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+enum command {
+  STATUS,
+  ATTACH,
+  SHUTDOWN,
+  PLAY,
+  PAUSE,
+  RESUME,
+  TOGGLE,
+  STOP,
+  SEEK,
+  VOLUME,
+  NEXT,
+  PREVIOUS,
+  QUEUE
+};
+typedef struct {
+  uint32_t version, id, cmd;
+  int32_t number;
+  char path[PATH_MAX];
+} Request;
+typedef struct {
+  uint32_t version, id;
+  int32_t error, playing, volume;
+  int64_t position_us, duration_us;
+  char track[PATH_MAX], message[256];
+} State;
+int endpoint(bool server);
+int connect_daemon(bool start);
+int exchange(int fd, Request request, State *reply);
+int serve(int ready);
+int background_setting(void);

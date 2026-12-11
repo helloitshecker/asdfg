@@ -1,0 +1,9 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {"name":"debug","generator":"Ninja","binaryDir":"${sourceDir}/build/${presetName}","cacheVariables":{"CMAKE_BUILD_TYPE":"Debug","CMAKE_C_COMPILER":"gcc"}},
+    {"name":"release","inherits":"debug","cacheVariables":{"CMAKE_BUILD_TYPE":"Release"}},
+    {"name":"profile","inherits":"debug","cacheVariables":{"CMAKE_BUILD_TYPE":"RelWithDebInfo"}},
+    {"name":"sanitize","inherits":"debug","cacheVariables":{"CMAKE_C_FLAGS":"-fsanitize=address,undefined -fno-omit-frame-pointer"}}
+  ]
+}

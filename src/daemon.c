@@ -1,0 +1,126 @@
+#include "player.h"
+#include <ctype.h>
+#include <errno.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t ending;
+static void terminate(int sig) {
+  (void)sig;
+  ending = 1;
+}
+
+int background_setting(void) {
+  char path[PATH_MAX];
+  const char *base = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+  if (!base && !home)
+    return 0;
+  if (snprintf(path, sizeof(path), "%s/%sasdfg/config.toml", base ? base : home,
+               base ? "" : ".config/") >= (int)sizeof(path))
+    return 0;
+  FILE *f = fopen(path, "r");
+  if (!f)
+    return 0;
+  char line[512];
+  bool enabled = false;
+  while (fgets(line, sizeof(line), f)) {
+    char *p = strchr(line, '#');
+    if (p)
+      *p = 0;
+    p = line;
+    while (isspace((unsigned char)*p))
+      ++p;
+    size_t n = strlen(p);
+    while (n && isspace((unsigned char)p[n - 1]))
+      p[--n] = 0;
+    char value[8], extra;
+    if (sscanf(p, "continue_playback_after_close = %7s %c", value, &extra) == 1)
+      enabled = !strcmp(value, "true");
+  }
+  fclose(f);
+  return enabled;
+}
+
+int serve(int ready) {
+  struct sigaction action = {.sa_handler = terminate};
+  sigaction(SIGTERM, &action, NULL);
+  sigaction(SIGINT, &action, NULL);
+  struct pollfd slots[65];
+  bool interactive[65] = {0};
+  for (size_t i = 0; i < 65; i++)
+    slots[i] = (struct pollfd){.fd = -1, .events = POLLIN};
+  slots[0].fd = endpoint(true);
+  if (slots[0].fd < 0)
+    return 1;
+  if (ready >= 0) {
+    if (write(ready, "1", 1) != 1)
+      return 1;
+    close(ready);
+  }
+  State state = {.version = 1, .volume = 80};
+  int leases = 0;
+  while (!ending) {
+    if (poll(slots, 65, -1) < 0) {
+      if (errno == EINTR)
+        continue;
+      return 1;
+    }
+    if (slots[0].revents & POLLIN) {
+      int fd = accept4(slots[0].fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+      if (fd >= 0) {
+        size_t i = 1;
+        while (i < 65 && slots[i].fd >= 0)
+          ++i;
+        if (i < 65)
+          slots[i].fd = fd;
+        else
+          close(fd);
+      }
+    }
+    for (size_t i = 1; i < 65; i++) {
+      if (!slots[i].revents)
+        continue;
+      Request req;
+      int fd = slots[i].fd;
+      if (recv(fd, &req, sizeof(req), MSG_TRUNC) != sizeof(req) ||
+          req.version != 1 || !memchr(req.path, 0, sizeof(req.path)))
+        goto disconnected;
+      state.id = req.id;
+      state.error = 0;
+      state.message[0] = 0;
+      switch (req.cmd) {
+      case ATTACH:
+        if (!interactive[i]) {
+          interactive[i] = true;
+          ++leases;
+        }
+        break;
+      case STATUS:
+        break;
+      case SHUTDOWN:
+        ending = 1;
+        break;
+      default:
+        state.error = EINVAL;
+        strcpy(state.message, "Unsupported command");
+        break;
+      }
+      if (send(fd, &state, sizeof(state), MSG_NOSIGNAL) == sizeof(state))
+        continue;
+    disconnected:
+      close(fd);
+      slots[i].fd = -1;
+      if (interactive[i]) {
+        interactive[i] = false;
+        if (!--leases && !background_setting())
+          ending = 1;
+      }
+    }
+  }
+  return 0;
+}
