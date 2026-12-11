@@ -54,6 +54,29 @@ int main(int argc, char **argv) {
   } else if (argc >= 2 && !strcmp(argv[1], "status") &&
              (argc == 2 || (argc == 3 && !strcmp(argv[2], "--json"))))
     json = argc == 3;
+  else if (argc == 3 && !strcmp(argv[1], "play")) {
+    req.cmd = PLAY;
+    if (!realpath(argv[2], req.path)) {
+      perror("Audio path");
+      return 1;
+    }
+  } else if (argc == 3 &&
+             (!strcmp(argv[1], "volume") || !strcmp(argv[1], "seek"))) {
+    req.cmd = !strcmp(argv[1], "volume") ? VOLUME : SEEK;
+    char *end;
+    errno = 0;
+    long value = strtol(argv[2], &end, 10);
+    if (errno || end == argv[2] || *end || value > INT_MAX || value < INT_MIN)
+      goto usage;
+    req.number = (int)value;
+  } else if (argc == 2 && !strcmp(argv[1], "pause"))
+    req.cmd = PAUSE;
+  else if (argc == 2 && !strcmp(argv[1], "resume"))
+    req.cmd = RESUME;
+  else if (argc == 2 && !strcmp(argv[1], "toggle"))
+    req.cmd = TOGGLE;
+  else if (argc == 2 && !strcmp(argv[1], "stop"))
+    req.cmd = STOP;
   else
     goto usage;
   int fd = connect_daemon(start);

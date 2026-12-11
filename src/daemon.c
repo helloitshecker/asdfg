@@ -1,3 +1,4 @@
+#include "audio.h"
 #include "player.h"
 #include <ctype.h>
 #include <errno.h>
@@ -64,11 +65,17 @@ int serve(int ready) {
   }
   State state = {.version = 1, .volume = 80};
   int leases = 0;
+  Audio *audio = NULL;
   while (!ending) {
-    if (poll(slots, 65, -1) < 0) {
+    if (poll(slots, 65, audio && state.playing ? 150 : -1) < 0) {
       if (errno == EINTR)
         continue;
       return 1;
+    }
+    if (audio && !audio_snapshot(audio, &state)) {
+      audio_close(audio);
+      audio = NULL;
+      state.playing = 0;
     }
     if (slots[0].revents & POLLIN) {
       int fd = accept4(slots[0].fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
@@ -94,6 +101,58 @@ int serve(int ready) {
       state.error = 0;
       state.message[0] = 0;
       switch (req.cmd) {
+      case PLAY:
+      case SEEK:
+      case RESUME:
+      case PAUSE:
+      case TOGGLE: {
+        bool paused = req.cmd == PAUSE ||
+                      (req.cmd == TOGGLE && state.playing) ||
+                      (req.cmd == SEEK && !state.playing);
+        if (req.cmd != PLAY && !state.track[0]) {
+          state.error = 1;
+          strcpy(state.message, "No track selected");
+          break;
+        }
+        if (req.cmd == PLAY || req.cmd == SEEK || !audio) {
+          int64_t start = req.cmd == SEEK ? state.position_us +
+                                                (int64_t)req.number * 1000000
+                                          : 0;
+          if (start < 0)
+            start = 0;
+          if (req.cmd == SEEK && state.duration_us && start > state.duration_us)
+            start = state.duration_us;
+          Audio *replacement = audio_open(
+              req.cmd == PLAY ? req.path : state.track, start, paused, &state);
+          if (!replacement)
+            break;
+          audio_close(audio);
+          audio = replacement;
+          state.position_us = start;
+          if (req.cmd == PLAY)
+            strcpy(state.track, req.path);
+        } else
+          audio_pause(audio, paused);
+        state.playing = !paused;
+        break;
+      }
+      case STOP:
+        audio_close(audio);
+        audio = NULL;
+        state.playing = 0;
+        state.position_us = state.duration_us = 0;
+        state.track[0] = 0;
+        break;
+      case VOLUME:
+        if (req.number < 0 || req.number > 100) {
+          state.error = 1;
+          strcpy(state.message, "Volume must be 0–100");
+          break;
+        }
+        state.volume = req.number;
+        if (audio)
+          audio_volume(audio, state.volume);
+        break;
       case ATTACH:
         if (!interactive[i]) {
           interactive[i] = true;
@@ -122,5 +181,6 @@ int serve(int ready) {
       }
     }
   }
+  audio_close(audio);
   return 0;
 }
