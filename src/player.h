@@ -1,4 +1,5 @@
 #pragma once
+#include "dsp.h"
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -23,7 +24,11 @@ enum command {
   ENQUEUE,
   REMOVE,
   CLEAR,
-  FETCH
+  FETCH,
+  EQ,
+  EQ_IMPORT,
+  EQ_BYPASS,
+  EQ_FLAT
 };
 typedef struct {
   uint32_t version, id, cmd;
@@ -40,6 +45,9 @@ typedef struct {
   char items[8][192];
   char lyric[3][384], source[48];
   int32_t lit;
+  Equalizer eq;
+  float spectrum[32];
+  char format[128];
 } State;
 int endpoint(bool server);
 int connect_daemon(bool start);

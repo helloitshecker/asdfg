@@ -1,6 +1,7 @@
 #include "player.h"
 #include "visual.h"
 #include <errno.h>
+#include <math.h>
 #include <notcurses/notcurses.h>
 #include <poll.h>
 #include <string.h>
@@ -60,6 +61,7 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
         : view == BROWSE ? "COLLECTION"
         : view == QUEUE  ? "UP NEXT"
         : view == FETCH  ? "LYRICS"
+        : view == EQ     ? "FREQUENCY RESPONSE"
                          : "NOW PLAYING",
         accent, true);
   if (help) {
@@ -70,6 +72,23 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
         "Q          Close interface"};
     for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++)
       label(p, 4 + (int)i * 2, x, w, keys[i], 0xece4fb, false);
+  } else if (view == EQ) {
+    Bank bank = eq_design(&s->eq);
+    int mid = rows / 2, h = rows > 12 ? (rows - 9) / 2 : 1;
+    for (int i = 0; i < w; i++) {
+      double hz = 20 * pow(1000., i / (double)(w > 1 ? w - 1 : 1)),
+             db = eq_response(&bank, hz);
+      int y = mid - (int)round(fmin(1, fmax(-1, db / 18)) * h);
+      label(p, mid, x + i, 1, "·", 0x615768, false);
+      label(p, y, x + i, 1, "━", accent, true);
+    }
+    if (selected >= 0 && selected < s->eq.count) {
+      Band b = s->eq.band[selected];
+      char desc[140];
+      snprintf(desc, sizeof(desc), "%s    %.0f Hz     %+.1f dB     Q %.2f",
+               s->eq.bypass ? "Bypassed" : "Filter", b.hz, b.gain, b.q);
+      label(p, rows - 3, x, w, desc, 0xf8ecff, true);
+    }
   } else if (view == FETCH) {
     label(p, rows / 2 - 3, x, w, s->lyric[0], 0xa396a9, false);
     label(p, rows / 2, x, w, s->lyric[1], s->lit ? 0xb1a0b7 : 0xfff5ff, true);
@@ -113,6 +132,12 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
       label(p, y + 6, v->text_x, cols - v->text_x - 1, s->lyric[1], accent,
             true);
     if (rows >= 10) {
+      if (rows >= 25 && s->playing) {
+        const char *bars[] = {" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"};
+        for (int i = 0; i < 32 && i < w; i++)
+          label(p, rows - 6, x + i, 1, bars[(int)(s->spectrum[i] * 8)], accent,
+                false);
+      }
       int progress = s->duration_us
                          ? (int)(w * (double)s->position_us / s->duration_us)
                          : 0;
@@ -169,7 +194,7 @@ int interface_run(int fd) {
         break;
       }
       dirty = true;
-      if (view && scanning != s.scanning)
+      if ((view == QUEUE || view == BROWSE) && scanning != s.scanning)
         exchange(controls, (Request){.cmd = view, .number = offset}, &page);
     }
     if (fds[1].revents) {
@@ -197,6 +222,17 @@ int interface_run(int fd) {
           else
             view = 0;
           break;
+        case 'e':
+        case 'E':
+          view = EQ;
+          selected = 0;
+          help = false;
+          break;
+        case 'x':
+          if (view != EQ)
+            continue;
+          cmd.cmd = EQ_BYPASS;
+          break;
         case 'l':
         case 'L':
           view = FETCH;
@@ -214,7 +250,14 @@ int interface_run(int fd) {
           break;
         case NCKEY_UP:
         case NCKEY_DOWN:
-          if (!view)
+          if (view == EQ && selected < s.eq.count) {
+            cmd.cmd = EQ;
+            cmd.number = selected;
+            snprintf(cmd.path, sizeof(cmd.path), "%.1f",
+                     s.eq.band[selected].gain + (key == NCKEY_UP ? .5 : -.5));
+            break;
+          }
+          if (view != BROWSE && view != QUEUE)
             continue;
           if (key == NCKEY_UP && selected > 0)
             --selected;
@@ -268,6 +311,11 @@ int interface_run(int fd) {
           break;
         case NCKEY_LEFT:
         case NCKEY_RIGHT:
+          if (view == EQ && s.eq.count) {
+            selected = (selected + s.eq.count + (key == NCKEY_LEFT ? -1 : 1)) %
+                       s.eq.count;
+            break;
+          }
           cmd.cmd = SEEK;
           cmd.number = key == NCKEY_LEFT ? -5 : 5;
           break;

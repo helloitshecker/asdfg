@@ -43,7 +43,16 @@ int main(int argc, char **argv) {
   }
   Request req = {0};
   bool start = true, json = false;
-  if (argc == 1) {
+  if (argc == 4 && !strcmp(argv[1], "eq") && !strcmp(argv[2], "import")) {
+    req.cmd = EQ_IMPORT;
+    if (!realpath(argv[3], req.path)) {
+      perror("Preset");
+      return 1;
+    }
+  } else if (argc == 3 && !strcmp(argv[1], "eq") &&
+             (!strcmp(argv[2], "flat") || !strcmp(argv[2], "bypass")))
+    req.cmd = !strcmp(argv[2], "flat") ? EQ_FLAT : EQ_BYPASS;
+  else if (argc == 1) {
     if (!isatty(0) || !isatty(1)) {
       fputs("An interactive terminal is required\n", stderr);
       return 2;

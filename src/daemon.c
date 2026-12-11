@@ -62,6 +62,7 @@ int serve(int ready) {
   if (slots[0].fd < 0)
     return 1;
   State state = {.version = 1, .volume = 80};
+  eq_flat(&state.eq);
   Library library = {0};
   if (library_open(&library, &state) < 0)
     return 1;
@@ -137,6 +138,42 @@ int serve(int ready) {
       state.error = 0;
       state.message[0] = 0;
       switch (req.cmd) {
+      case EQ:
+      case EQ_IMPORT:
+      case EQ_BYPASS:
+      case EQ_FLAT: {
+        Equalizer eq = state.eq;
+        if (req.cmd == EQ_IMPORT) {
+          if (eq_import(&eq, req.path) < 0) {
+            state.error = 1;
+            strcpy(state.message, "Unsupported or invalid AutoEQ preset");
+            break;
+          }
+        } else if (req.cmd == EQ_FLAT)
+          eq_flat(&eq);
+        else if (req.cmd == EQ_BYPASS)
+          eq.bypass = !eq.bypass;
+        else {
+          char *end;
+          double gain = strtod(req.path, &end);
+          if (*end || end == req.path || req.number < 0 ||
+              req.number >= eq.count) {
+            state.error = 1;
+            strcpy(state.message, "Invalid EQ band or gain");
+            break;
+          }
+          eq.band[req.number].gain = gain;
+        }
+        if (!eq_valid(&eq)) {
+          state.error = 1;
+          strcpy(state.message, "EQ value outside supported range");
+          break;
+        }
+        state.eq = eq;
+        if (audio)
+          audio_eq(audio, &eq);
+        break;
+      }
       case FETCH:
         fetcher_request(fetcher, &state);
         break;

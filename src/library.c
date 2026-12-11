@@ -76,6 +76,8 @@ int library_open(Library *l, State *s) {
           "CREATE TABLE IF NOT EXISTS session(id INTEGER PRIMARY KEY,track "
           "TEXT,title TEXT,artist TEXT,album TEXT,pos INTEGER,duration "
           "INTEGER,volume INTEGER,cursor INTEGER);"
+          "CREATE TABLE IF NOT EXISTS equalizer(slot INTEGER PRIMARY KEY,hz "
+          "REAL,gain REAL,q REAL,type INTEGER,preamp REAL,bypass INTEGER);"
           "PRAGMA user_version=1; COMMIT;") < 0)
     return -1;
   sqlite3_stmt *q =
@@ -92,6 +94,19 @@ int library_open(Library *l, State *s) {
     l->cursor = sqlite3_column_int64(q, 7);
   }
   sqlite3_finalize(q);
+  Equalizer eq = {0};
+  q = query(l->db,
+            "SELECT hz,gain,q,type,preamp,bypass FROM equalizer ORDER BY slot");
+  while (eq.count < EQ_BANDS && sqlite3_step(q) == SQLITE_ROW) {
+    eq.band[eq.count++] =
+        (Band){sqlite3_column_double(q, 0), sqlite3_column_double(q, 1),
+               sqlite3_column_double(q, 2), sqlite3_column_int(q, 3)};
+    eq.preamp = sqlite3_column_double(q, 4);
+    eq.bypass = sqlite3_column_int(q, 5);
+  }
+  sqlite3_finalize(q);
+  if (eq.count && eq_valid(&eq))
+    s->eq = eq;
   l->notify = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   return l->notify < 0 ? -1 : 0;
 }
@@ -112,6 +127,24 @@ void library_close(Library *l, const State *s) {
   if (sqlite3_step(q) != SQLITE_DONE)
     fprintf(stderr, "Session write: %s\n", sqlite3_errmsg(l->db));
   sqlite3_finalize(q);
+  if (sql(l->db, "BEGIN IMMEDIATE; DELETE FROM equalizer") == 0) {
+    q = query(l->db, "INSERT INTO equalizer VALUES(?,?,?,?,?,?,?)");
+    bool ok = true;
+    for (int i = 0; i < s->eq.count && ok; i++) {
+      Band b = s->eq.band[i];
+      sqlite3_bind_int(q, 1, i);
+      sqlite3_bind_double(q, 2, b.hz);
+      sqlite3_bind_double(q, 3, b.gain);
+      sqlite3_bind_double(q, 4, b.q);
+      sqlite3_bind_int(q, 5, b.type);
+      sqlite3_bind_double(q, 6, s->eq.preamp);
+      sqlite3_bind_int(q, 7, s->eq.bypass);
+      ok = sqlite3_step(q) == SQLITE_DONE;
+      sqlite3_reset(q);
+    }
+    sqlite3_finalize(q);
+    sql(l->db, ok ? "COMMIT" : "ROLLBACK");
+  }
   sqlite3_close(l->db);
   close(l->notify);
 }
