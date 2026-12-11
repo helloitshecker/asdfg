@@ -177,8 +177,8 @@ configurable keybindings and full Vim navigation modes; genre/folder/most-played
 views; MPRIS album-art export; device hotplug recovery beyond stream errors;
 bit-perfect output (the app never claims it); ETag revalidation for Unison
 caches; and provider integrations that lack a lawful public interface (see
-`docs/LYRICS.md`). Gapless/crossfade and playlist management are the largest
-remaining gaps.
+`docs/LYRICS.md`). Gapless/crossfade and advanced playlist management are the
+largest remaining gaps.
 
 Tests cover LRC/TTML parsing and timing, the LRCLIB response matcher, EQ design
 and measured gain, command-palette ranking and motion easing, the daemon's
