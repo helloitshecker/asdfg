@@ -60,7 +60,8 @@ artwork identity changes, not on every redraw.
 
 ## Input and accessibility
 
-All actions are keyboard reachable. Mouse input is additive: clicking the
+All actions are keyboard reachable; J/K mirror up/down for Vim-style browsing.
+Mouse input is additive: clicking the
 progress rail seeks, clicking playback state toggles, clicking the frequency
 plot selects an EQ band and sets gain. Contextual help is an overlay, not a
 permanent shortcut legend. Errors are transient notices. Reduced motion and a

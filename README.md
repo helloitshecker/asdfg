@@ -41,7 +41,7 @@ mouse clicks seek, toggle playback and adjust the equalizer.
 | --- | --- |
 | Space | Play or pause |
 | Left / Right | Seek five seconds |
-| Up / Down | Navigate the current view, adjust an EQ band, move a setting |
+| Up / Down or J / K | Navigate the current view, adjust an EQ band, move a setting |
 | Enter | Play the selection, open an album, toggle a setting |
 | Esc | Leave the view, dismiss a prompt, discard the help overlay |
 | B | Album grid |

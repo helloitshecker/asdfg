@@ -494,6 +494,11 @@ int interface_run(int fd) {
           key = NCKEY_UP;
         if (key == NCKEY_SCROLL_DOWN)
           key = NCKEY_DOWN;
+        // Basic Vim-style navigation; the rest of the bindings stay literal.
+        if (key == 'j')
+          key = NCKEY_DOWN;
+        else if (key == 'k')
+          key = NCKEY_UP;
         switch (key) {
         case 'g':
         case 'G':
