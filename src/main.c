@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/pidfd.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 #include <yyjson.h>
 
@@ -133,6 +134,12 @@ int main(int argc, char **argv) {
     req.cmd = PREVIOUS;
   else if (argc == 2 && !strcmp(argv[1], "queue"))
     req.cmd = QUEUE;
+  else if (argc == 2 && !strcmp(argv[1], "favourite"))
+    req.cmd = FAVORITE;
+  else if (argc == 2 && !strcmp(argv[1], "favourites"))
+    req.cmd = FAVOURITES;
+  else if (argc == 2 && !strcmp(argv[1], "recent"))
+    req.cmd = RECENT;
   else if (argc == 3 && !strcmp(argv[1], "queue") && !strcmp(argv[2], "clear"))
     req.cmd = CLEAR;
   else if ((argc == 2 || argc == 3) && !strcmp(argv[1], "library")) {
@@ -175,7 +182,8 @@ int main(int argc, char **argv) {
       return 1;
     }
   }
-  if (req.cmd == QUEUE || req.cmd == BROWSE) {
+  if (req.cmd == QUEUE || req.cmd == BROWSE || req.cmd == ALBUMS ||
+      req.cmd == FAVOURITES || req.cmd == RECENT) {
     for (;;) {
       for (int i = 0; i < state.count; i++) {
         printf("%lld  ", (long long)state.ids[i]);
@@ -193,7 +201,23 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (req.cmd == SCAN) {
-    puts("Scan started");
+    puts("Scanning…");
+    struct timespec pause = {.tv_nsec = 100000000};
+    for (int attempt = 0; attempt < 1200 && state.scanning; attempt++) {
+      nanosleep(&pause, NULL);
+      Request status = {.cmd = STATUS};
+      if (exchange(fd, status, &state) < 0)
+        return 1;
+    }
+    if (state.scanning) {
+      fputs("Scan is still running in the background\n", stderr);
+      return 1;
+    }
+    if (state.error) {
+      fprintf(stderr, "%s\n", state.message);
+      return 1;
+    }
+    puts("Scan complete");
     return 0;
   }
   return print_state(&state, json);

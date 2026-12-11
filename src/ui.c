@@ -70,6 +70,7 @@ static void gallery(struct notcurses *nc, Collection *c, const State *page,
                     int selected, int rows, int cols) {
   int columns = cols >= 64 ? 2 : 1, lines = (4 + columns - 1) / columns;
   int w = (cols - 4) / columns, h = (rows - 4) / lines;
+  int image_h = h > 4 ? h - 3 : h;
   if (rows != c->rows || cols != c->cols) {
     gallery_clear(c);
     c->rows = rows;
@@ -100,15 +101,16 @@ static void gallery(struct notcurses *nc, Collection *c, const State *page,
       t->plane = NULL;
     }
     t->image = img;
-    if (!t->plane && img && w >= 4 && h >= 3)
-      t->plane = image_place(nc, img, y, x, h - 2, w - 2);
+    if (!t->plane && img && w >= 4 && image_h >= 2)
+      t->plane = image_place(nc, img, y, x, image_h, w - 2);
     struct ncplane *p = notcurses_stdplane(nc);
-    if (!img && h >= 3)
-      label(p, y + h / 2 - 1, x + 2, w - 4, "♪", 0xa389b1, true);
-    label(p, y + h - 2, x, w - 1, page->items[i],
+    if (!img && image_h >= 3)
+      label(p, y + image_h / 2, x + 2, w - 4, "♪", 0xa389b1, true);
+    label(p, y + image_h + 1, x, w - 1, page->items[i],
           selected == i ? 0xffe5ff : 0xc4b4cb, selected == i);
     if (selected == i)
-      label(p, y + h - 1, x, w - 1, "━━━━", accent ? accent : 0xbd9bdd, true);
+      label(p, y + image_h + 2, x, w - 1, "━━━━", accent ? accent : 0xbd9bdd,
+            true);
   }
   if (!page->count)
     label(notcurses_stdplane(nc), 4, 2, cols - 4,
@@ -116,7 +118,7 @@ static void gallery(struct notcurses *nc, Collection *c, const State *page,
 }
 static bool is_page(int view) {
   return view == QUEUE || view == BROWSE || view == ALBUMS ||
-         view == ALBUM_TRACKS;
+         view == ALBUM_TRACKS || view == FAVOURITES || view == RECENT;
 }
 static int page_request(Collection *c, int view, int offset, State *page) {
   Request r = {.cmd = view, .number = offset};
@@ -158,6 +160,8 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
         : view == BROWSE       ? "COLLECTION"
         : view == ALBUMS       ? "ALBUMS"
         : view == ALBUM_TRACKS ? "TRACKLIST"
+        : view == FAVOURITES   ? "FAVOURITES"
+        : view == RECENT       ? "RECENTLY PLAYED"
         : view == QUEUE        ? "UP NEXT"
         : view == FETCH        ? "LYRICS"
         : view == EQ           ? "FREQUENCY RESPONSE"
@@ -283,12 +287,18 @@ static void draw(struct notcurses *nc, const State *s, bool help, Sleeve *v,
         label(p, rows - 4, x + i, 1, "━", i < progress ? 0xd4b1ff : 0x514556,
               false);
       char line[160];
+      char heart[24] = "";
+      if (s->track[0])
+        snprintf(heart, sizeof(heart), "%s  %d plays", s->favourite ? "♥" : "♡",
+                 s->plays);
       int sec = (int)(s->position_us / 1000000),
           end = (int)(s->duration_us / 1000000);
       snprintf(line, sizeof(line), "%s     %d:%02d  /  %d:%02d     %d%%",
                s->playing ? "Ⅱ" : "▶", sec / 60, sec % 60, end / 60, end % 60,
                s->volume);
       label(p, rows - 2, x, w, line, 0xece4fb, false);
+      if (w > 24)
+        label(p, rows - 2, x + w - 18, 18, heart, 0xc9b5dc, false);
     }
   }
 }
@@ -474,6 +484,26 @@ int interface_run(int fd) {
         if (key == NCKEY_SCROLL_DOWN)
           key = NCKEY_DOWN;
         switch (key) {
+        case 'f':
+          if (view)
+            continue;
+          cmd.cmd = FAVORITE;
+          break;
+        case 'F':
+          view = FAVOURITES;
+          help = false;
+          offset = selected = 0;
+          if (page_request(&collection, view, 0, &page) < 0)
+            quit = true;
+          break;
+        case 'h':
+        case 'H':
+          view = RECENT;
+          help = false;
+          offset = selected = 0;
+          if (page_request(&collection, view, 0, &page) < 0)
+            quit = true;
+          break;
         case '/':
         case 'o':
         case 'O':
@@ -576,6 +606,14 @@ int interface_run(int fd) {
           break;
         case NCKEY_UP:
         case NCKEY_DOWN:
+          if (view == QUEUE && ncinput_ctrl_p(&input)) {
+            cmd.cmd = QUEUE_MOVE;
+            cmd.number = key == NCKEY_UP ? -1 : 1;
+            if (exchange(controls, cmd, &s) >= 0)
+              page_request(&collection, view, offset, &page);
+            cmd.cmd = 0;
+            break;
+          }
           if (view == BACKGROUND) {
             selected = (selected + 9 + (key == NCKEY_UP ? -1 : 1)) % 9;
             break;

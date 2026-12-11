@@ -20,3 +20,7 @@ int library_page(Library *l, const Request *r, State *s);
 int library_path(Library *l, int id, char *path);
 int queue_step(Library *l, int dir, char *path);
 int queue_modify(Library *l, const Request *req);
+int queue_move(Library *l, int dir);
+int library_played(Library *l, const char *path, State *s);
+int library_favourite(Library *l, const char *path, State *s);
+int library_stats(Library *l, const char *path, State *s);

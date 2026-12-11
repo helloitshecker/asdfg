@@ -41,7 +41,11 @@ enum command {
   RESAMPLER,
   MOTION,
   SPECTRUM,
-  LYRIC_OFFSET
+  LYRIC_OFFSET,
+  FAVORITE,
+  FAVOURITES,
+  RECENT,
+  QUEUE_MOVE
 };
 typedef struct {
   uint32_t version, id, cmd;
@@ -64,6 +68,7 @@ typedef struct {
   char format[128];
   int32_t shuffle, repeat, background;
   int32_t replaygain, resampler, reduced_motion, visualize, offset_ms;
+  int32_t favourite, plays;
   char device[256];
 } State;
 int endpoint(bool server);

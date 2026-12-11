@@ -39,6 +39,8 @@ int serve(int ready) {
   Library library = {0};
   if (library_open(&library, &state) < 0)
     return 1;
+  if (state.track[0])
+    library_stats(&library, state.track, &state);
   slots[65] = (struct pollfd){.fd = library.notify, .events = POLLIN};
   Fetcher *fetcher = fetcher_new();
   if (!fetcher)
@@ -93,6 +95,7 @@ int serve(int ready) {
           state.playing = 1;
           state.position_us = 0;
           strcpy(state.track, path);
+          library_played(&library, path, &state);
         }
       }
     }
@@ -166,6 +169,19 @@ int serve(int ready) {
         } else
           state.background = !!req.number;
         break;
+      case FAVORITE:
+        if (!state.track[0] ||
+            library_favourite(&library, state.track, &state) < 0) {
+          state.error = 1;
+          strcpy(state.message, "This track is not in the library");
+        }
+        break;
+      case QUEUE_MOVE:
+        if (queue_move(&library, req.number < 0 ? -1 : 1) < 0) {
+          state.error = 1;
+          strcpy(state.message, "Queue item cannot move further");
+        }
+        break;
       case SHUFFLE:
         state.shuffle = !!req.number;
         break;
@@ -220,6 +236,8 @@ int serve(int ready) {
         State detail = state;
         if (library_path(&library, req.number, detail.track) < 0)
           detail.error = 1;
+        else
+          library_stats(&library, detail.track, &detail);
         if (send(fd, &detail, sizeof(detail), MSG_NOSIGNAL) != sizeof(detail))
           goto disconnected;
         continue;
@@ -227,6 +245,8 @@ int serve(int ready) {
       case QUEUE:
       case ALBUMS:
       case ALBUM_TRACKS:
+      case FAVOURITES:
+      case RECENT:
       case BROWSE: {
         State page = state;
         if (library_page(&library, &req, &page) < 0) {
@@ -321,8 +341,10 @@ int serve(int ready) {
           audio_close(audio);
           audio = replacement;
           state.position_us = start;
-          if (req.cmd == PLAY)
+          if (req.cmd == PLAY) {
             strcpy(state.track, req.path);
+            library_played(&library, req.path, &state);
+          }
         } else
           audio_pause(audio, paused);
         state.playing = !paused;

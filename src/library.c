@@ -84,6 +84,20 @@ int library_open(Library *l, State *s) {
           "INTEGER,offset_ms INTEGER);"
           "PRAGMA user_version=1; COMMIT;") < 0)
     return -1;
+  // Additive migrations keep existing catalogues usable.
+  sqlite3_stmt *columns = NULL;
+  if (sqlite3_prepare_v2(l->db,
+                         "SELECT favourite,plays,last_played FROM "
+                         "tracks LIMIT 1",
+                         -1, &columns, NULL) != SQLITE_OK) {
+    sqlite3_finalize(columns);
+    if (sql(l->db, "BEGIN; ALTER TABLE tracks ADD COLUMN favourite INTEGER "
+                   "NOT NULL DEFAULT 0; ALTER TABLE tracks ADD COLUMN plays "
+                   "INTEGER NOT NULL DEFAULT 0; ALTER TABLE tracks ADD COLUMN "
+                   "last_played INTEGER NOT NULL DEFAULT 0; COMMIT;") < 0)
+      return -1;
+  }
+  sqlite3_finalize(columns);
   sqlite3_stmt *q =
       query(l->db, "SELECT track,title,artist,album,pos,duration,volume,cursor "
                    "FROM session WHERE id=1");
@@ -218,7 +232,8 @@ static int index_file(sqlite3 *db, const char *path, const struct stat *st) {
   av_dict_free(&opts);
   if (ret < 0)
     return 0;
-  if (av_find_best_stream(f, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0) < 0) {
+  if (avformat_find_stream_info(f, NULL) < 0 ||
+      av_find_best_stream(f, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0) < 0) {
     avformat_close_input(&f);
     return 0;
   }
@@ -234,6 +249,8 @@ static int index_file(sqlite3 *db, const char *path, const struct stat *st) {
   sqlite3_bind_int64(q, 5, stamp);
   sqlite3_bind_int64(q, 6, st->st_size);
   ret = sqlite3_step(q);
+  if (ret != SQLITE_DONE)
+    fprintf(stderr, "Index %s: %s\n", path, sqlite3_errmsg(db));
   sqlite3_finalize(q);
   avformat_close_input(&f);
   return ret == SQLITE_DONE ? 0 : -1;
@@ -324,6 +341,12 @@ int library_page(Library *l, const Request *r, State *s) {
           ? "SELECT id,title FROM tracks WHERE (album,artist)=(SELECT "
             "album,artist FROM tracks WHERE id=?2) ORDER BY path LIMIT 8 "
             "OFFSET ?1"
+      : r->cmd == FAVOURITES
+          ? "SELECT id,title FROM tracks WHERE favourite=1 ORDER BY title "
+            "COLLATE NOCASE LIMIT 8 OFFSET ?1"
+      : r->cmd == RECENT
+          ? "SELECT id,title FROM tracks WHERE last_played>0 ORDER BY "
+            "last_played DESC LIMIT 8 OFFSET ?1"
       : r->cmd == QUEUE
           ? "SELECT q.id,coalesce(t.title,q.path) FROM queue q LEFT JOIN "
             "tracks t ON t.path=q.path ORDER BY q.id LIMIT 8 OFFSET ?1"
@@ -384,5 +407,86 @@ int queue_modify(Library *l, const Request *r) {
     sqlite3_bind_text(q, 1, r->path, -1, SQLITE_STATIC);
   bool ok = sqlite3_step(q) == SQLITE_DONE && sqlite3_changes(l->db) > 0;
   sqlite3_finalize(q);
+  return ok ? 0 : -1;
+}
+int library_played(Library *l, const char *path, State *s) {
+  sqlite3_stmt *q = query(l->db, "UPDATE tracks SET plays=plays+1,"
+                                 "last_played=unixepoch() WHERE path=?");
+  sqlite3_bind_text(q, 1, path, -1, SQLITE_STATIC);
+  bool ok = sqlite3_step(q) == SQLITE_DONE;
+  sqlite3_finalize(q);
+  if (!ok)
+    return -1;
+  q = query(l->db, "SELECT favourite,plays FROM tracks WHERE path=?");
+  sqlite3_bind_text(q, 1, path, -1, SQLITE_STATIC);
+  if (sqlite3_step(q) == SQLITE_ROW) {
+    s->favourite = sqlite3_column_int(q, 0);
+    s->plays = sqlite3_column_int(q, 1);
+  }
+  sqlite3_finalize(q);
+  return 0;
+}
+int library_stats(Library *l, const char *path, State *s) {
+  sqlite3_stmt *q =
+      query(l->db, "SELECT favourite,plays FROM tracks WHERE path=?");
+  sqlite3_bind_text(q, 1, path, -1, SQLITE_STATIC);
+  if (sqlite3_step(q) == SQLITE_ROW) {
+    s->favourite = sqlite3_column_int(q, 0);
+    s->plays = sqlite3_column_int(q, 1);
+  }
+  sqlite3_finalize(q);
+  return 0;
+}
+int library_favourite(Library *l, const char *path, State *s) {
+  sqlite3_stmt *q = query(l->db, "UPDATE tracks SET favourite=1-favourite "
+                                 "WHERE path=?");
+  sqlite3_bind_text(q, 1, path, -1, SQLITE_STATIC);
+  bool ok = sqlite3_step(q) == SQLITE_DONE && sqlite3_changes(l->db) > 0;
+  sqlite3_finalize(q);
+  if (!ok)
+    return -1;
+  q = query(l->db, "SELECT favourite,plays FROM tracks WHERE path=?");
+  sqlite3_bind_text(q, 1, path, -1, SQLITE_STATIC);
+  if (sqlite3_step(q) == SQLITE_ROW) {
+    s->favourite = sqlite3_column_int(q, 0);
+    s->plays = sqlite3_column_int(q, 1);
+  }
+  sqlite3_finalize(q);
+  return 0;
+}
+int queue_move(Library *l, int dir) {
+  sqlite3_stmt *q = query(
+      l->db, dir > 0
+                 ? "SELECT id FROM queue WHERE id>? ORDER BY id LIMIT 1"
+                 : "SELECT id FROM queue WHERE id<? ORDER BY id DESC LIMIT 1");
+  sqlite3_bind_int64(q, 1, l->cursor);
+  if (sqlite3_step(q) != SQLITE_ROW) {
+    sqlite3_finalize(q);
+    return -1;
+  }
+  int64_t target = sqlite3_column_int64(q, 0);
+  sqlite3_finalize(q);
+  int64_t moved = l->cursor;
+  if (sql(l->db, "BEGIN IMMEDIATE") < 0)
+    return -1;
+  q = query(l->db, "UPDATE queue SET id=? WHERE id=?");
+  bool ok = true;
+  int64_t temporary = -moved;
+  sqlite3_bind_int64(q, 1, temporary);
+  sqlite3_bind_int64(q, 2, moved);
+  ok = sqlite3_step(q) == SQLITE_DONE;
+  sqlite3_reset(q);
+  sqlite3_bind_int64(q, 1, moved);
+  sqlite3_bind_int64(q, 2, target);
+  ok = ok && sqlite3_step(q) == SQLITE_DONE;
+  sqlite3_reset(q);
+  sqlite3_bind_int64(q, 1, target);
+  sqlite3_bind_int64(q, 2, temporary);
+  ok = ok && sqlite3_step(q) == SQLITE_DONE;
+  sqlite3_finalize(q);
+  if (sql(l->db, ok ? "COMMIT" : "ROLLBACK") < 0)
+    return -1;
+  if (ok)
+    l->cursor = target;
   return ok ? 0 : -1;
 }
